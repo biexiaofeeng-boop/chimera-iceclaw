@@ -15,7 +15,11 @@ use crate::agent::BrokenTool;
 use crate::agent::routine::{Routine, RoutineRun, RunStatus};
 use crate::config::DatabaseConfig;
 use crate::context::{ActionRecord, JobContext, JobState};
-use crate::control_plane::{ControlTaskAcceptance, ControlTaskRecord, TaskEventRecord};
+use crate::control_plane::{
+    ControlTaskAcceptance, ControlTaskAssignmentRecord, ControlTaskAttemptRecord,
+    ControlTaskRecord, ControlTaskTreeEventRecord, ControlTreeTaskRecord, ExecutionResult,
+    TaskEventRecord,
+};
 use crate::db::{
     ApiTokenRecord, ControlPlaneStore, ConversationStore, Database, JobStore, RoutineStore,
     SandboxStore, SettingsStore, ToolFailureStore, UserRecord, UserStore, WorkspaceStore,
@@ -425,8 +429,12 @@ impl ControlPlaneStore for PgBackend {
         &self,
         task: &ControlTaskRecord,
         accepted_event: &TaskEventRecord,
+        root_tree_task: &ControlTreeTaskRecord,
+        root_tree_event: &ControlTaskTreeEventRecord,
     ) -> Result<ControlTaskAcceptance, DatabaseError> {
-        self.store.accept_control_task(task, accepted_event).await
+        self.store
+            .accept_control_task(task, accepted_event, root_tree_task, root_tree_event)
+            .await
     }
 
     async fn get_control_task_by_intent_id(
@@ -441,6 +449,116 @@ impl ControlPlaneStore for PgBackend {
         task_id: &str,
     ) -> Result<Vec<TaskEventRecord>, DatabaseError> {
         self.store.list_control_task_events(task_id).await
+    }
+
+    async fn insert_control_tree_task(
+        &self,
+        task: &ControlTreeTaskRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        self.store.insert_control_tree_task(task, event).await
+    }
+
+    async fn update_control_tree_task(
+        &self,
+        task: &ControlTreeTaskRecord,
+    ) -> Result<(), DatabaseError> {
+        self.store.update_control_tree_task(task).await
+    }
+
+    async fn get_control_tree_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<ControlTreeTaskRecord>, DatabaseError> {
+        self.store.get_control_tree_task(task_id).await
+    }
+
+    async fn list_control_tree_tasks(
+        &self,
+        root_task_id: &str,
+    ) -> Result<Vec<ControlTreeTaskRecord>, DatabaseError> {
+        self.store.list_control_tree_tasks(root_task_id).await
+    }
+
+    async fn insert_control_task_assignment(
+        &self,
+        assignment: &ControlTaskAssignmentRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        self.store
+            .insert_control_task_assignment(assignment, event)
+            .await
+    }
+
+    async fn update_control_task_assignment(
+        &self,
+        assignment: &ControlTaskAssignmentRecord,
+    ) -> Result<(), DatabaseError> {
+        self.store.update_control_task_assignment(assignment).await
+    }
+
+    async fn list_control_task_assignments(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<ControlTaskAssignmentRecord>, DatabaseError> {
+        self.store.list_control_task_assignments(task_id).await
+    }
+
+    async fn insert_control_task_attempt(
+        &self,
+        attempt: &ControlTaskAttemptRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        self.store.insert_control_task_attempt(attempt, event).await
+    }
+
+    async fn update_control_task_attempt(
+        &self,
+        attempt: &ControlTaskAttemptRecord,
+    ) -> Result<(), DatabaseError> {
+        self.store.update_control_task_attempt(attempt).await
+    }
+
+    async fn list_control_task_attempts(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<ControlTaskAttemptRecord>, DatabaseError> {
+        self.store.list_control_task_attempts(task_id).await
+    }
+
+    async fn append_control_task_tree_event(
+        &self,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        self.store.append_control_task_tree_event(event).await
+    }
+
+    async fn list_control_task_tree_events(
+        &self,
+        root_task_id: &str,
+    ) -> Result<Vec<ControlTaskTreeEventRecord>, DatabaseError> {
+        self.store.list_control_task_tree_events(root_task_id).await
+    }
+
+    async fn update_control_task_record_from_tree(
+        &self,
+        task_id: &str,
+        status: &str,
+        queue_state: &str,
+        next_action: &str,
+        summary: &str,
+        latest_execution_result: &Option<ExecutionResult>,
+    ) -> Result<(), DatabaseError> {
+        self.store
+            .update_control_task_record_from_tree(
+                task_id,
+                status,
+                queue_state,
+                next_action,
+                summary,
+                latest_execution_result,
+            )
+            .await
     }
 }
 

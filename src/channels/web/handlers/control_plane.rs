@@ -1,12 +1,16 @@
 use std::sync::Arc;
 
-use axum::{Json, extract::State, http::StatusCode};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::StatusCode,
+};
 
 use crate::channels::web::auth::AuthenticatedUser;
 use crate::channels::web::server::GatewayState;
 use crate::control_plane::{
-    ControlPlaneErrorEnvelope, ControlPlaneManager, ControlPlaneResponseError, TaskIntent,
-    TaskReceipt,
+    ControlPlaneErrorEnvelope, ControlPlaneManager, ControlPlaneResponseError,
+    ControlTaskTreeSnapshot, TaskIntent, TaskReceipt,
 };
 
 fn error_response(
@@ -24,6 +28,58 @@ pub async fn control_task_accept_handler(
 ) -> Result<Json<TaskReceipt>, (StatusCode, Json<ControlPlaneErrorEnvelope>)> {
     ControlPlaneManager
         .accept_task_intent(intent, &user.user_id, state.store.clone())
+        .await
+        .map(Json)
+        .map_err(error_response)
+}
+
+pub async fn control_task_tree_handler(
+    State(state): State<Arc<GatewayState>>,
+    AuthenticatedUser(user): AuthenticatedUser,
+    Path(task_id): Path<String>,
+) -> Result<Json<ControlTaskTreeSnapshot>, (StatusCode, Json<ControlPlaneErrorEnvelope>)> {
+    let Some(store) = state.store.clone() else {
+        return Err(error_response(
+            ControlPlaneResponseError::new(
+                503,
+                "control_store_unavailable",
+                "Database store is required for control-plane task tree queries",
+            )
+            .with_task_id(task_id),
+        ));
+    };
+    let Some(task) = store.get_control_tree_task(&task_id).await.map_err(|e| {
+        error_response(
+            ControlPlaneResponseError::new(
+                500,
+                "control_tree_load_failed",
+                format!("Failed to load task tree node: {e}"),
+            )
+            .with_task_id(task_id.clone()),
+        )
+    })?
+    else {
+        return Err(error_response(
+            ControlPlaneResponseError::new(
+                404,
+                "control_task_not_found",
+                "Task ID is not known to the control-plane task tree",
+            )
+            .with_task_id(task_id),
+        ));
+    };
+    if task.user_id != user.user_id {
+        return Err(error_response(
+            ControlPlaneResponseError::new(
+                403,
+                "control_task_forbidden",
+                "Authenticated user does not own this task tree",
+            )
+            .with_task_id(task.task_id),
+        ));
+    }
+    ControlPlaneManager
+        .get_task_tree(&task.task_id, Some(store))
         .await
         .map(Json)
         .map_err(error_response)
@@ -83,8 +139,16 @@ mod tests {
                 post(control_task_accept_handler),
             )
             .route(
+                "/api/control/tasks/{task_id}/tree",
+                axum::routing::get(control_task_tree_handler),
+            )
+            .route(
                 "/api/controlplane/task-intents",
                 post(control_task_accept_handler),
+            )
+            .route(
+                "/api/controlplane/tasks/{task_id}/tree",
+                axum::routing::get(control_task_tree_handler),
             )
             .layer(middleware::from_fn_with_state(
                 crate::channels::web::auth::CombinedAuthState::from(MultiAuthState::single(
@@ -167,5 +231,31 @@ mod tests {
         assert_eq!(receipt.intent_id, "handler-intent-legacy-1");
         assert_eq!(receipt.status, "accepted");
         assert_eq!(receipt.next_action, "dispatch_pending");
+    }
+
+    #[tokio::test]
+    async fn tree_route_returns_root_snapshot() {
+        let (db, _dir) = test_db().await;
+        let manager = ControlPlaneManager;
+        let receipt = manager
+            .accept_task_intent(sample_intent(), "alice", Some(db.clone()))
+            .await
+            .unwrap();
+        let app = router(build_state(Some(db)));
+
+        let req = Request::builder()
+            .method("GET")
+            .uri(format!("/api/control/tasks/{}/tree", receipt.task_id))
+            .header("Authorization", "Bearer tok-alice")
+            .body(Body::empty())
+            .unwrap();
+
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        let snapshot: ControlTaskTreeSnapshot = serde_json::from_slice(&body).unwrap();
+        assert_eq!(snapshot.root_task_id, receipt.root_task_id);
+        assert_eq!(snapshot.tasks.len(), 1);
+        assert_eq!(snapshot.tasks[0].task_id, receipt.task_id);
     }
 }
