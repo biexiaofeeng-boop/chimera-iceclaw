@@ -50,24 +50,31 @@ pid_value() {
   fi
 }
 
+is_ironclaw_process() {
+  local pid="$1"
+  local cmdline
+  cmdline="$(ps -p "${pid}" -o command= 2>/dev/null || true)"
+  [[ "${cmdline}" =~ /ironclaw(-[0-9]{8}-[0-9]{6}-[0-9a-f]+)?([[:space:]]run)?$ ]]
+}
+
 discover_pid() {
-  local pid cmdline
+  local pid
 
   pid="$(pid_value)"
-  if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
-    cmdline="$(ps -p "${pid}" -o command= 2>/dev/null || true)"
-    if [[ "${cmdline}" == *ironclaw* ]]; then
-      printf '%s\n' "${pid}"
-      return 0
-    fi
+  if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null && is_ironclaw_process "${pid}"; then
+    printf '%s\n' "${pid}"
+    return 0
   fi
 
   pid="$(
     ps -axo pid=,command= | awk '
-      /\/ironclaw([^[:space:]]*)?([[:space:]]|$)/ && $0 !~ /macos-service\.sh/ { print $1; exit }
+      /\/ironclaw(-[0-9]{8}-[0-9]{6}-[0-9a-f]+)?( run)?$/ && $0 !~ /macos-service\.sh/ {
+        print $1;
+        exit
+      }
     ' | tr -d '[:space:]'
   )"
-  if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null; then
+  if [ -n "${pid}" ] && kill -0 "${pid}" 2>/dev/null && is_ironclaw_process "${pid}"; then
     printf '%s\n' "${pid}"
     return 0
   fi
