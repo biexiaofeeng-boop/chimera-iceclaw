@@ -2,10 +2,11 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+source "${SCRIPT_DIR}/common.sh"
+REPO_ROOT="$(deploy_repo_root)"
 
-GATEWAY_BASE="${GATEWAY_BASE:-http://127.0.0.1:3000}"
-AUTH_TOKEN="${AUTH_TOKEN:-dev-token}"
+GATEWAY_BASE="${GATEWAY_BASE:-$(deploy_gateway_base_url)}"
+AUTH_TOKEN="${AUTH_TOKEN:-$(deploy_gateway_token)}"
 SKIP_BUILD="${SKIP_BUILD:-false}"
 SKIP_HTTP="${SKIP_HTTP:-false}"
 
@@ -18,11 +19,9 @@ Usage:
 
 Checks:
   - current git branch / commit / remotes
-  - cargo build (unless SKIP_BUILD=true)
+  - cargo build + immutable snapshot (unless SKIP_BUILD=true)
   - macOS service status script
-  - GET /api/gateway/status
-  - GET /api/runtime/health
-  - GET /v1/models
+  - control-plane smoke script
 EOF
 }
 
@@ -39,11 +38,8 @@ git -C "${REPO_ROOT}" remote -v
 echo ""
 
 if [ "${SKIP_BUILD}" != "true" ]; then
-  echo "==> cargo build"
-  (
-    cd "${REPO_ROOT}"
-    cargo build
-  )
+  echo "==> build-local"
+  bash "${SCRIPT_DIR}/build-local.sh"
   echo ""
 fi
 
@@ -55,18 +51,7 @@ echo "==> Service status"
 echo ""
 
 if [ "${SKIP_HTTP}" != "true" ]; then
-  auth_header="Authorization: Bearer ${AUTH_TOKEN}"
-  echo "==> GET ${GATEWAY_BASE}/api/gateway/status"
-  curl -fsS -H "${auth_header}" "${GATEWAY_BASE}/api/gateway/status"
-  echo ""
-  echo ""
-
-  echo "==> GET ${GATEWAY_BASE}/api/runtime/health"
-  curl -fsS -H "${auth_header}" "${GATEWAY_BASE}/api/runtime/health"
-  echo ""
-  echo ""
-
-  echo "==> GET ${GATEWAY_BASE}/v1/models"
-  curl -fsS -H "${auth_header}" "${GATEWAY_BASE}/v1/models"
-  echo ""
+  echo "==> control-plane smoke"
+  AUTH_TOKEN="${AUTH_TOKEN}" BASE_URL="${GATEWAY_BASE}" \
+    bash "${SCRIPT_DIR}/smoke-controlplane.sh"
 fi

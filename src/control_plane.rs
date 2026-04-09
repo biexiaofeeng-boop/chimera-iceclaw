@@ -978,36 +978,14 @@ impl ControlPlaneManager {
         let store = require_store(store, None, Some(task_id))?;
         let mut task = load_task(&*store, task_id).await?;
         if task.status == ControlTaskState::Done {
-            return Ok(task);
+            return self
+                .finish_completed_task(task, None, &request, store.clone())
+                .await;
         }
         ensure_task_not_cancelled(&task)?;
 
         let now = truncate_to_millis(Utc::now());
-        if let Some(attempt_id) = request.attempt_id.as_deref() {
-            let mut attempt = load_attempt(&*store, task_id, attempt_id).await?;
-            if attempt.status != ControlAttemptState::Succeeded {
-                attempt.status = ControlAttemptState::Succeeded;
-                attempt.completed_at_utc = Some(now);
-                attempt.failure_code = None;
-                attempt.failure_detail = None;
-                attempt.retryable = false;
-                attempt.artifacts_json = request.artifacts_json.clone();
-                attempt.evidence_json = request.evidence_json.clone();
-                attempt.updated_at_utc = now;
-                store
-                    .update_control_task_attempt(&attempt)
-                    .await
-                    .map_err(|e| {
-                        store_error(
-                            e,
-                            "control_tree_complete_failed",
-                            "Failed to update task attempt",
-                            None,
-                            Some(task_id),
-                        )
-                    })?;
-            }
-        }
+        mark_attempt_completed(&*store, task_id, &request, now).await?;
         maybe_release_current_assignment(&*store, &task, now).await?;
         let previous_state = task.status;
         task.status = ControlTaskState::Done;
@@ -1038,21 +1016,8 @@ impl ControlPlaneManager {
                 Some(task_id),
             )
         })?;
-        store
-            .append_control_task_tree_event(&event)
+        self.finish_completed_task(task, Some(event), &request, store.clone())
             .await
-            .map_err(|e| {
-                store_error(
-                    e,
-                    "control_tree_complete_failed",
-                    "Failed to persist completion event",
-                    None,
-                    Some(task_id),
-                )
-            })?;
-        self.refresh_task_tree(&task.root_task_id, store.clone())
-            .await?;
-        load_task(&*store, task_id).await
     }
 
     pub async fn fail_attempt(
@@ -1497,7 +1462,7 @@ impl ControlPlaneManager {
         root_task_id: &str,
         store: Arc<dyn Database>,
     ) -> Result<(), ControlPlaneResponseError> {
-        let mut tasks = store
+        let tasks = store
             .list_control_tree_tasks(root_task_id)
             .await
             .map_err(|e| {
@@ -1517,21 +1482,27 @@ impl ControlPlaneManager {
             .iter()
             .map(|task| (task.task_id.clone(), depth(&tasks, task)))
             .collect();
-        tasks.sort_by_key(|task| task_depths.get(&task.task_id).copied().unwrap_or(0));
-        tasks.reverse();
-        let snapshot = tasks.clone();
-        let children = build_children_map(&snapshot);
-        let mut changed_tasks = Vec::new();
-        for task in &snapshot {
-            let Some(child_ids) = children.get(&task.task_id) else {
+        let mut ordered_task_ids: Vec<String> =
+            tasks.iter().map(|task| task.task_id.clone()).collect();
+        ordered_task_ids.sort_by_key(|task_id| task_depths.get(task_id).copied().unwrap_or(0));
+        ordered_task_ids.reverse();
+        let children = build_children_map(&tasks);
+        let mut working_tasks: HashMap<String, ControlTreeTaskRecord> = tasks
+            .into_iter()
+            .map(|task| (task.task_id.clone(), task))
+            .collect();
+        for task_id in ordered_task_ids {
+            let Some(child_ids) = children.get(&task_id) else {
                 continue;
             };
-            let child_tasks: Vec<_> = snapshot
+            let Some(task) = working_tasks.get(&task_id).cloned() else {
+                continue;
+            };
+            let child_tasks: Vec<_> = child_ids
                 .iter()
-                .filter(|candidate| child_ids.contains(&candidate.task_id))
-                .cloned()
+                .filter_map(|child_id| working_tasks.get(child_id).cloned())
                 .collect();
-            let Some((derived_state, derived_summary)) = derive_parent_state(task, &child_tasks)
+            let Some((derived_state, derived_summary)) = derive_parent_state(&task, &child_tasks)
             else {
                 continue;
             };
@@ -1589,22 +1560,89 @@ impl ControlPlaneManager {
                             Some(root_task_id),
                         )
                     })?;
-                changed_tasks.push(updated);
+                working_tasks.insert(updated.task_id.clone(), updated);
             }
         }
 
-        if let Some(root_task) = changed_tasks
-            .into_iter()
-            .find(|task| task.task_id == root_task_id)
-            .or_else(|| {
-                snapshot
-                    .into_iter()
-                    .find(|task| task.task_id == root_task_id)
-            })
-        {
+        if let Some(root_task) = working_tasks.remove(root_task_id) {
             sync_root_control_task(&*store, &root_task).await?;
         }
         Ok(())
+    }
+
+    async fn finish_completed_task(
+        &self,
+        mut task: ControlTreeTaskRecord,
+        completion_event: Option<ControlTaskTreeEventRecord>,
+        request: &CompleteTaskRequest,
+        store: Arc<dyn Database>,
+    ) -> Result<ControlTreeTaskRecord, ControlPlaneResponseError> {
+        let now = truncate_to_millis(Utc::now());
+        let task_needs_repair = task.status != ControlTaskState::Done
+            || task.summary.as_deref() != Some(request.summary.as_str())
+            || task.current_assignment_id.is_some()
+            || task.last_error.is_some()
+            || task.completed_at_utc.is_none()
+            || task.cancelled_at_utc.is_some()
+            || task.suspended_at_utc.is_some();
+        if task_needs_repair {
+            task.status = ControlTaskState::Done;
+            task.summary = Some(request.summary.clone());
+            task.last_error = None;
+            task.completed_at_utc.get_or_insert(now);
+            task.cancelled_at_utc = None;
+            task.suspended_at_utc = None;
+            task.current_assignment_id = None;
+            task.updated_at_utc = now;
+            store.update_control_tree_task(&task).await.map_err(|e| {
+                store_error(
+                    e,
+                    "control_tree_complete_failed",
+                    "Failed to repair completed task",
+                    None,
+                    Some(&task.task_id),
+                )
+            })?;
+        }
+
+        let completion_event_exists = load_tree_events(&*store, &task.root_task_id)
+            .await?
+            .into_iter()
+            .any(|event| {
+                event.task_id == task.task_id
+                    && event.event_type == CONTROL_TASK_TREE_EVENT_COMPLETED
+            });
+        if !completion_event_exists {
+            let event = completion_event.unwrap_or_else(|| {
+                build_tree_event(
+                    &task,
+                    None,
+                    request.attempt_id.as_deref(),
+                    CONTROL_TASK_TREE_EVENT_COMPLETED,
+                    None,
+                    Some(ControlTaskState::Done),
+                    serde_json::json!({
+                        "summary": request.summary,
+                        "repair": true,
+                    }),
+                )
+            });
+            store
+                .append_control_task_tree_event(&event)
+                .await
+                .map_err(|e| {
+                    store_error(
+                        e,
+                        "control_tree_complete_failed",
+                        "Failed to persist completion event",
+                        None,
+                        Some(&task.task_id),
+                    )
+                })?;
+        }
+        self.refresh_task_tree(&task.root_task_id, store.clone())
+            .await?;
+        load_task(&*store, &task.task_id).await
     }
 }
 
@@ -1884,6 +1922,67 @@ async fn load_attempt(
                 "Attempt ID is not known for the task",
             )
             .with_task_id(task_id.to_string())
+        })
+}
+
+async fn load_tree_events(
+    store: &dyn Database,
+    root_task_id: &str,
+) -> Result<Vec<ControlTaskTreeEventRecord>, ControlPlaneResponseError> {
+    store
+        .list_control_task_tree_events(root_task_id)
+        .await
+        .map_err(|e| {
+            store_error(
+                e,
+                "control_tree_load_failed",
+                "Failed to load task tree events",
+                None,
+                Some(root_task_id),
+            )
+        })
+}
+
+async fn mark_attempt_completed(
+    store: &dyn Database,
+    task_id: &str,
+    request: &CompleteTaskRequest,
+    now: DateTime<Utc>,
+) -> Result<(), ControlPlaneResponseError> {
+    let Some(attempt_id) = request.attempt_id.as_deref() else {
+        return Ok(());
+    };
+    let mut attempt = load_attempt(store, task_id, attempt_id).await?;
+    let needs_update = attempt.status != ControlAttemptState::Succeeded
+        || attempt.completed_at_utc.is_none()
+        || attempt.failure_code.is_some()
+        || attempt.failure_detail.is_some()
+        || attempt.retryable
+        || attempt.artifacts_json != request.artifacts_json
+        || attempt.evidence_json != request.evidence_json;
+    if !needs_update {
+        return Ok(());
+    }
+
+    attempt.status = ControlAttemptState::Succeeded;
+    attempt.completed_at_utc = Some(now);
+    attempt.failure_code = None;
+    attempt.failure_detail = None;
+    attempt.retryable = false;
+    attempt.artifacts_json = request.artifacts_json.clone();
+    attempt.evidence_json = request.evidence_json.clone();
+    attempt.updated_at_utc = now;
+    store
+        .update_control_task_attempt(&attempt)
+        .await
+        .map_err(|e| {
+            store_error(
+                e,
+                "control_tree_complete_failed",
+                "Failed to update task attempt",
+                None,
+                Some(task_id),
+            )
         })
 }
 
@@ -2175,6 +2274,9 @@ fn execution_result_for_root(task: &ControlTreeTaskRecord) -> Option<ExecutionRe
     if !task.status.is_terminal() {
         return None;
     }
+    let attempt = u32::try_from(task.retry_count.max(0))
+        .unwrap_or(0)
+        .saturating_add(1);
     Some(ExecutionResult {
         result_id: Uuid::new_v4().to_string(),
         task_id: task.task_id.clone(),
@@ -2190,7 +2292,7 @@ fn execution_result_for_root(task: &ControlTreeTaskRecord) -> Option<ExecutionRe
         completed_at_utc: task.completed_at_utc.or(task.cancelled_at_utc),
         producer_type: CONTROL_PLANE_PRODUCER_TYPE.to_string(),
         producer_id: CONTROL_PLANE_ACCEPTED_BY.to_string(),
-        attempt: task.retry_count as u32,
+        attempt,
     })
 }
 
@@ -2387,6 +2489,96 @@ mod tests {
 
     #[cfg(feature = "libsql")]
     #[tokio::test]
+    async fn grandchild_completion_rolls_up_all_ancestors() {
+        let (db, _dir) = test_db().await;
+        let manager = ControlPlaneManager;
+        let receipt = manager
+            .accept_task_intent(
+                sample_intent("intent-tree-grandchild-1", "alice"),
+                "alice",
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let child = manager
+            .create_child_task(
+                &receipt.task_id,
+                CreateChildTaskRequest {
+                    goal: "Parent node".to_string(),
+                    title: Some("child".to_string()),
+                    priority: None,
+                    requested_mode: Some("worker".to_string()),
+                    is_required: true,
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        let grandchild = manager
+            .create_child_task(
+                &child.task_id,
+                CreateChildTaskRequest {
+                    goal: "Leaf node".to_string(),
+                    title: Some("grandchild".to_string()),
+                    priority: None,
+                    requested_mode: Some("worker".to_string()),
+                    is_required: true,
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let completed = manager
+            .complete_task(
+                &grandchild.task_id,
+                CompleteTaskRequest {
+                    summary: "leaf done".to_string(),
+                    attempt_id: None,
+                    artifacts_json: empty_array(),
+                    evidence_json: empty_array(),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(completed.status, ControlTaskState::Done);
+
+        let snapshot = manager
+            .get_task_tree(&receipt.task_id, Some(db.clone()))
+            .await
+            .unwrap();
+        let root = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == receipt.task_id)
+            .unwrap();
+        let child_after = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == child.task_id)
+            .unwrap();
+        let grandchild_after = snapshot
+            .tasks
+            .iter()
+            .find(|task| task.task_id == grandchild.task_id)
+            .unwrap();
+        assert_eq!(root.status, ControlTaskState::Done);
+        assert_eq!(child_after.status, ControlTaskState::Done);
+        assert_eq!(grandchild_after.status, ControlTaskState::Done);
+
+        let control_record = db
+            .get_control_task_by_intent_id("intent-tree-grandchild-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(control_record.status, ControlTaskState::Done.as_str());
+        assert_eq!(control_record.queue_state, "completed");
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
     async fn child_fail_retry_and_complete_updates_rollup() {
         let (db, _dir) = test_db().await;
         let manager = ControlPlaneManager;
@@ -2500,6 +2692,195 @@ mod tests {
             .unwrap();
         assert_eq!(root.status, ControlTaskState::Done);
         assert_eq!(snapshot.attempts.len(), 2);
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn complete_task_repairs_missing_event_and_root_sync() {
+        let (db, _dir) = test_db().await;
+        let manager = ControlPlaneManager;
+        let receipt = manager
+            .accept_task_intent(
+                sample_intent("intent-tree-repair-1", "alice"),
+                "alice",
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let now = truncate_to_millis(Utc::now());
+        let mut root = db
+            .get_control_tree_task(&receipt.task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        root.status = ControlTaskState::Done;
+        root.summary = Some("root done".to_string());
+        root.completed_at_utc = Some(now);
+        root.updated_at_utc = now;
+        root.current_assignment_id = None;
+        db.update_control_tree_task(&root).await.unwrap();
+
+        let accepted_record = db
+            .get_control_task_by_intent_id("intent-tree-repair-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(accepted_record.status, CONTROL_PLANE_STATUS_ACCEPTED);
+        assert!(accepted_record.latest_execution_result.is_none());
+
+        let repaired = manager
+            .complete_task(
+                &receipt.task_id,
+                CompleteTaskRequest {
+                    summary: "root done".to_string(),
+                    attempt_id: None,
+                    artifacts_json: empty_array(),
+                    evidence_json: empty_array(),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(repaired.status, ControlTaskState::Done);
+
+        let events = db
+            .list_control_task_tree_events(&receipt.task_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| {
+                    event.task_id == receipt.task_id
+                        && event.event_type == CONTROL_TASK_TREE_EVENT_COMPLETED
+                })
+                .count(),
+            1
+        );
+
+        let repaired_record = db
+            .get_control_task_by_intent_id("intent-tree-repair-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(repaired_record.status, ControlTaskState::Done.as_str());
+        assert_eq!(repaired_record.queue_state, "completed");
+        assert_eq!(
+            repaired_record
+                .latest_execution_result
+                .as_ref()
+                .map(|result| result.attempt),
+            Some(1)
+        );
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn root_execution_result_attempt_matches_retry_count_plus_one() {
+        let (db, _dir) = test_db().await;
+        let manager = ControlPlaneManager;
+        let receipt = manager
+            .accept_task_intent(
+                sample_intent("intent-root-attempt-1", "alice"),
+                "alice",
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let first_assignment = manager
+            .claim_task(
+                &receipt.task_id,
+                ClaimTaskRequest {
+                    assignee_type: "worker".to_string(),
+                    assignee_id: "w-root".to_string(),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        let first_attempt = manager
+            .start_attempt(
+                &receipt.task_id,
+                StartAttemptRequest {
+                    assignment_id: Some(first_assignment.assignment_id),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        manager
+            .fail_attempt(
+                &receipt.task_id,
+                FailAttemptRequest {
+                    attempt_id: first_attempt.attempt_id,
+                    failure_code: "timeout".to_string(),
+                    failure_detail: "root timed out".to_string(),
+                    retryable: true,
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        manager
+            .retry_task(
+                &receipt.task_id,
+                RetryTaskRequest {
+                    summary: Some("retry root".to_string()),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let second_assignment = manager
+            .claim_task(
+                &receipt.task_id,
+                ClaimTaskRequest {
+                    assignee_type: "worker".to_string(),
+                    assignee_id: "w-root".to_string(),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        let second_attempt = manager
+            .start_attempt(
+                &receipt.task_id,
+                StartAttemptRequest {
+                    assignment_id: Some(second_assignment.assignment_id),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        manager
+            .complete_task(
+                &receipt.task_id,
+                CompleteTaskRequest {
+                    summary: "root done".to_string(),
+                    attempt_id: Some(second_attempt.attempt_id),
+                    artifacts_json: empty_array(),
+                    evidence_json: empty_array(),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let control_record = db
+            .get_control_task_by_intent_id("intent-root-attempt-1")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            control_record
+                .latest_execution_result
+                .as_ref()
+                .map(|result| result.attempt),
+            Some(2)
+        );
     }
 
     #[cfg(feature = "libsql")]
