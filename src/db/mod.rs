@@ -32,6 +32,11 @@ use uuid::Uuid;
 use crate::agent::BrokenTool;
 use crate::agent::routine::{Routine, RoutineRun, RunStatus};
 use crate::context::{ActionRecord, JobContext, JobState};
+use crate::control_plane::{
+    ControlTaskAcceptance, ControlTaskAssignmentRecord, ControlTaskAttemptRecord,
+    ControlTaskRecord, ControlTaskTreeEventRecord, ControlTreeTaskRecord, ExecutionResult,
+    TaskEventRecord,
+};
 use crate::error::DatabaseError;
 use crate::error::WorkspaceError;
 use crate::history::{
@@ -531,6 +536,85 @@ pub trait SandboxStore: Send + Sync {
 }
 
 #[async_trait]
+pub trait ControlPlaneStore: Send + Sync {
+    async fn accept_control_task(
+        &self,
+        task: &ControlTaskRecord,
+        accepted_event: &TaskEventRecord,
+        root_tree_task: &ControlTreeTaskRecord,
+        root_tree_event: &ControlTaskTreeEventRecord,
+    ) -> Result<ControlTaskAcceptance, DatabaseError>;
+    async fn get_control_task_by_intent_id(
+        &self,
+        intent_id: &str,
+    ) -> Result<Option<ControlTaskRecord>, DatabaseError>;
+    async fn list_control_task_events(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<TaskEventRecord>, DatabaseError>;
+    async fn insert_control_tree_task(
+        &self,
+        task: &ControlTreeTaskRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError>;
+    async fn update_control_tree_task(
+        &self,
+        task: &ControlTreeTaskRecord,
+    ) -> Result<(), DatabaseError>;
+    async fn get_control_tree_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<ControlTreeTaskRecord>, DatabaseError>;
+    async fn list_control_tree_tasks(
+        &self,
+        root_task_id: &str,
+    ) -> Result<Vec<ControlTreeTaskRecord>, DatabaseError>;
+    async fn insert_control_task_assignment(
+        &self,
+        assignment: &ControlTaskAssignmentRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError>;
+    async fn update_control_task_assignment(
+        &self,
+        assignment: &ControlTaskAssignmentRecord,
+    ) -> Result<(), DatabaseError>;
+    async fn list_control_task_assignments(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<ControlTaskAssignmentRecord>, DatabaseError>;
+    async fn insert_control_task_attempt(
+        &self,
+        attempt: &ControlTaskAttemptRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError>;
+    async fn update_control_task_attempt(
+        &self,
+        attempt: &ControlTaskAttemptRecord,
+    ) -> Result<(), DatabaseError>;
+    async fn list_control_task_attempts(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<ControlTaskAttemptRecord>, DatabaseError>;
+    async fn append_control_task_tree_event(
+        &self,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError>;
+    async fn list_control_task_tree_events(
+        &self,
+        root_task_id: &str,
+    ) -> Result<Vec<ControlTaskTreeEventRecord>, DatabaseError>;
+    async fn update_control_task_record_from_tree(
+        &self,
+        task_id: &str,
+        status: &str,
+        queue_state: &str,
+        next_action: &str,
+        summary: &str,
+        latest_execution_result: &Option<ExecutionResult>,
+    ) -> Result<(), DatabaseError>;
+}
+
+#[async_trait]
 pub trait RoutineStore: Send + Sync {
     async fn create_routine(&self, routine: &Routine) -> Result<(), DatabaseError>;
     async fn get_routine(&self, id: Uuid) -> Result<Option<Routine>, DatabaseError>;
@@ -921,6 +1005,7 @@ pub trait Database:
     ConversationStore
     + JobStore
     + SandboxStore
+    + ControlPlaneStore
     + RoutineStore
     + ToolFailureStore
     + SettingsStore

@@ -7,12 +7,20 @@ use chrono::{DateTime, Utc};
 #[cfg(feature = "postgres")]
 use deadpool_postgres::{Config, Pool};
 use rust_decimal::Decimal;
+#[cfg(feature = "postgres")]
+use tokio_postgres::error::SqlState;
 use uuid::Uuid;
 
 #[cfg(feature = "postgres")]
 use crate::config::DatabaseConfig;
 #[cfg(feature = "postgres")]
 use crate::context::{ActionRecord, JobContext, JobState};
+#[cfg(feature = "postgres")]
+use crate::control_plane::{
+    ControlAssignmentStatus, ControlAttemptState, ControlTaskAcceptance,
+    ControlTaskAssignmentRecord, ControlTaskAttemptRecord, ControlTaskRecord, ControlTaskState,
+    ControlTaskTreeEventRecord, ControlTreeTaskRecord, ExecutionResult, TaskEventRecord,
+};
 #[cfg(feature = "postgres")]
 use crate::error::DatabaseError;
 
@@ -544,8 +552,991 @@ impl AgentJobSummary {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct ControlTaskSummaryRecord {
+    pub receipt_id: String,
+    pub intent_id: String,
+    pub task_id: String,
+    pub root_task_id: String,
+    pub source_system: String,
+    pub channel_id: Option<String>,
+    pub external_thread_id: Option<String>,
+    pub user_id: String,
+    pub project_id: Option<String>,
+    pub session_id: Option<String>,
+    pub input_text: String,
+    pub attachments_ref_json: serde_json::Value,
+    pub interaction_summary: Option<String>,
+    pub requested_goal: String,
+    pub requested_constraints_json: serde_json::Value,
+    pub priority_hint: Option<String>,
+    pub risk_hint: Option<String>,
+    pub requested_mode: Option<String>,
+    pub observed_at_utc: DateTime<Utc>,
+    pub observed_at_local: Option<String>,
+    pub timezone: String,
+    pub node_id: Option<String>,
+    pub status: String,
+    pub accepted_by: String,
+    pub accepted_at_utc: DateTime<Utc>,
+    pub queue_state: String,
+    pub next_action: String,
+    pub summary: String,
+    pub intent_payload_json: serde_json::Value,
+    pub intent_payload_hash: String,
+    pub dispatch_request_json: serde_json::Value,
+    pub latest_execution_result_json: Option<serde_json::Value>,
+}
+
+#[cfg(feature = "postgres")]
+fn control_task_from_summary(
+    summary: ControlTaskSummaryRecord,
+) -> Result<ControlTaskRecord, DatabaseError> {
+    let dispatch_request = serde_json::from_value(summary.dispatch_request_json).map_err(|e| {
+        DatabaseError::Query(format!(
+            "Failed to decode control task dispatch_request_json: {e}"
+        ))
+    })?;
+    let latest_execution_result = match summary.latest_execution_result_json {
+        Some(value) => Some(serde_json::from_value(value).map_err(|e| {
+            DatabaseError::Query(format!(
+                "Failed to decode control task latest_execution_result_json: {e}"
+            ))
+        })?),
+        None => None,
+    };
+
+    Ok(ControlTaskRecord {
+        receipt_id: summary.receipt_id,
+        intent_id: summary.intent_id,
+        task_id: summary.task_id,
+        root_task_id: summary.root_task_id,
+        source_system: summary.source_system,
+        channel_id: summary.channel_id,
+        external_thread_id: summary.external_thread_id,
+        user_id: summary.user_id,
+        project_id: summary.project_id,
+        session_id: summary.session_id,
+        input_text: summary.input_text,
+        attachments_ref: summary.attachments_ref_json,
+        interaction_summary: summary.interaction_summary,
+        requested_goal: summary.requested_goal,
+        requested_constraints: summary.requested_constraints_json,
+        priority_hint: summary.priority_hint,
+        risk_hint: summary.risk_hint,
+        requested_mode: summary.requested_mode,
+        observed_at_utc: summary.observed_at_utc,
+        observed_at_local: summary.observed_at_local,
+        timezone: summary.timezone,
+        node_id: summary.node_id,
+        status: summary.status,
+        accepted_by: summary.accepted_by,
+        accepted_at_utc: summary.accepted_at_utc,
+        queue_state: summary.queue_state,
+        next_action: summary.next_action,
+        summary: summary.summary,
+        intent_payload: summary.intent_payload_json,
+        intent_payload_hash: summary.intent_payload_hash,
+        dispatch_request,
+        latest_execution_result,
+    })
+}
+
+#[cfg(feature = "postgres")]
+fn control_task_summary_from_row(row: &tokio_postgres::Row) -> ControlTaskSummaryRecord {
+    ControlTaskSummaryRecord {
+        receipt_id: row.get("receipt_id"),
+        intent_id: row.get("intent_id"),
+        task_id: row.get("task_id"),
+        root_task_id: row.get("root_task_id"),
+        source_system: row.get("source_system"),
+        channel_id: row.get("channel_id"),
+        external_thread_id: row.get("external_thread_id"),
+        user_id: row.get("user_id"),
+        project_id: row.get("project_id"),
+        session_id: row.get("session_id"),
+        input_text: row.get("input_text"),
+        attachments_ref_json: row.get("attachments_ref_json"),
+        interaction_summary: row.get("interaction_summary"),
+        requested_goal: row.get("requested_goal"),
+        requested_constraints_json: row.get("requested_constraints_json"),
+        priority_hint: row.get("priority_hint"),
+        risk_hint: row.get("risk_hint"),
+        requested_mode: row.get("requested_mode"),
+        observed_at_utc: row.get("observed_at_utc"),
+        observed_at_local: row.get("observed_at_local"),
+        timezone: row.get("timezone"),
+        node_id: row.get("node_id"),
+        status: row.get("status"),
+        accepted_by: row.get("accepted_by"),
+        accepted_at_utc: row.get("accepted_at_utc"),
+        queue_state: row.get("queue_state"),
+        next_action: row.get("next_action"),
+        summary: row.get("summary"),
+        intent_payload_json: row.get("intent_payload_json"),
+        intent_payload_hash: row.get("intent_payload_hash"),
+        dispatch_request_json: row.get("dispatch_request_json"),
+        latest_execution_result_json: row.get("latest_execution_result_json"),
+    }
+}
+
+#[cfg(feature = "postgres")]
+fn parse_control_task_state(value: &str) -> Result<ControlTaskState, DatabaseError> {
+    ControlTaskState::from_str(value)
+        .ok_or_else(|| DatabaseError::Query(format!("Unknown control task state value: {value}")))
+}
+
+#[cfg(feature = "postgres")]
+fn parse_assignment_status(value: &str) -> Result<ControlAssignmentStatus, DatabaseError> {
+    ControlAssignmentStatus::from_str(value)
+        .ok_or_else(|| DatabaseError::Query(format!("Unknown assignment status value: {value}")))
+}
+
+#[cfg(feature = "postgres")]
+fn parse_attempt_state(value: &str) -> Result<ControlAttemptState, DatabaseError> {
+    ControlAttemptState::from_str(value)
+        .ok_or_else(|| DatabaseError::Query(format!("Unknown attempt state value: {value}")))
+}
+
+#[cfg(feature = "postgres")]
+fn control_tree_task_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<ControlTreeTaskRecord, DatabaseError> {
+    Ok(ControlTreeTaskRecord {
+        task_id: row.get("task_id"),
+        root_task_id: row.get("root_task_id"),
+        parent_task_id: row.get("parent_task_id"),
+        title: row.get("title"),
+        goal: row.get("goal"),
+        status: parse_control_task_state(row.get::<_, &str>("status"))?,
+        priority: row.get("priority"),
+        requested_mode: row.get("requested_mode"),
+        source_system: row.get("source_system"),
+        channel_id: row.get("channel_id"),
+        external_thread_id: row.get("external_thread_id"),
+        user_id: row.get("user_id"),
+        project_id: row.get("project_id"),
+        session_id: row.get("session_id"),
+        node_id: row.get("node_id"),
+        created_at_utc: row.get("created_at_utc"),
+        updated_at_utc: row.get("updated_at_utc"),
+        started_at_utc: row.get("started_at_utc"),
+        completed_at_utc: row.get("completed_at_utc"),
+        cancelled_at_utc: row.get("cancelled_at_utc"),
+        suspended_at_utc: row.get("suspended_at_utc"),
+        last_error: row.get("last_error"),
+        summary: row.get("summary"),
+        retry_count: row.get("retry_count"),
+        current_assignment_id: row.get("current_assignment_id"),
+        is_required: row.get("is_required"),
+    })
+}
+
+#[cfg(feature = "postgres")]
+fn control_assignment_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<ControlTaskAssignmentRecord, DatabaseError> {
+    Ok(ControlTaskAssignmentRecord {
+        assignment_id: row.get("assignment_id"),
+        task_id: row.get("task_id"),
+        assignee_type: row.get("assignee_type"),
+        assignee_id: row.get("assignee_id"),
+        status: parse_assignment_status(row.get::<_, &str>("status"))?,
+        claimed_at_utc: row.get("claimed_at_utc"),
+        released_at_utc: row.get("released_at_utc"),
+        created_at_utc: row.get("created_at_utc"),
+        updated_at_utc: row.get("updated_at_utc"),
+    })
+}
+
+#[cfg(feature = "postgres")]
+fn control_attempt_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<ControlTaskAttemptRecord, DatabaseError> {
+    Ok(ControlTaskAttemptRecord {
+        attempt_id: row.get("attempt_id"),
+        task_id: row.get("task_id"),
+        assignment_id: row.get("assignment_id"),
+        attempt_index: row.get("attempt_index"),
+        status: parse_attempt_state(row.get::<_, &str>("status"))?,
+        started_at_utc: row.get("started_at_utc"),
+        completed_at_utc: row.get("completed_at_utc"),
+        failure_code: row.get("failure_code"),
+        failure_detail: row.get("failure_detail"),
+        retryable: row.get("retryable"),
+        artifacts_json: row.get("artifacts_json"),
+        evidence_json: row.get("evidence_json"),
+        created_at_utc: row.get("created_at_utc"),
+        updated_at_utc: row.get("updated_at_utc"),
+    })
+}
+
+#[cfg(feature = "postgres")]
+fn control_tree_event_from_row(row: &tokio_postgres::Row) -> ControlTaskTreeEventRecord {
+    ControlTaskTreeEventRecord {
+        event_id: row.get("event_id"),
+        root_task_id: row.get("root_task_id"),
+        task_id: row.get("task_id"),
+        assignment_id: row.get("assignment_id"),
+        attempt_id: row.get("attempt_id"),
+        event_type: row.get("event_type"),
+        from_state: row.get("from_state"),
+        to_state: row.get("to_state"),
+        payload: row.get("payload_json"),
+        created_at_utc: row.get("created_at_utc"),
+        seq: row.get("seq"),
+    }
+}
+
 #[cfg(feature = "postgres")]
 impl Store {
+    pub async fn accept_control_task(
+        &self,
+        task: &ControlTaskRecord,
+        accepted_event: &TaskEventRecord,
+        root_tree_task: &ControlTreeTaskRecord,
+        root_tree_event: &ControlTaskTreeEventRecord,
+    ) -> Result<ControlTaskAcceptance, DatabaseError> {
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+
+        if let Some(row) = tx
+            .query_opt(
+                "SELECT * FROM control_tasks WHERE intent_id = $1",
+                &[&task.intent_id],
+            )
+            .await?
+        {
+            let existing = control_task_from_summary(control_task_summary_from_row(&row))?;
+            tx.commit().await?;
+            return Ok(
+                if existing.intent_payload_hash == task.intent_payload_hash {
+                    ControlTaskAcceptance::Existing(existing)
+                } else {
+                    ControlTaskAcceptance::Conflict(existing)
+                },
+            );
+        }
+
+        let latest_execution_result_json: Option<serde_json::Value> = task
+            .latest_execution_result
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| {
+                DatabaseError::Query(format!(
+                    "Failed to encode control task latest_execution_result_json: {e}"
+                ))
+            })?;
+        let dispatch_request_json = serde_json::to_value(&task.dispatch_request).map_err(|e| {
+            DatabaseError::Query(format!(
+                "Failed to encode control task dispatch_request_json: {e}"
+            ))
+        })?;
+
+        let insert_result = tx
+            .execute(
+                r#"
+                INSERT INTO control_tasks (
+                    receipt_id, intent_id, task_id, root_task_id, source_system,
+                    channel_id, external_thread_id, user_id, project_id, session_id,
+                    input_text, attachments_ref_json, interaction_summary, requested_goal,
+                    requested_constraints_json, priority_hint, risk_hint, requested_mode,
+                    observed_at_utc, observed_at_local, timezone, node_id, status,
+                    accepted_by, accepted_at_utc, queue_state, next_action, summary,
+                    intent_payload_json, intent_payload_hash, dispatch_request_json,
+                    latest_execution_result_json
+                ) VALUES (
+                    $1, $2, $3, $4, $5,
+                    $6, $7, $8, $9, $10,
+                    $11, $12, $13, $14,
+                    $15, $16, $17, $18,
+                    $19, $20, $21, $22, $23,
+                    $24, $25, $26, $27, $28,
+                    $29, $30, $31, $32
+                )
+                "#,
+                &[
+                    &task.receipt_id,
+                    &task.intent_id,
+                    &task.task_id,
+                    &task.root_task_id,
+                    &task.source_system,
+                    &task.channel_id,
+                    &task.external_thread_id,
+                    &task.user_id,
+                    &task.project_id,
+                    &task.session_id,
+                    &task.input_text,
+                    &task.attachments_ref,
+                    &task.interaction_summary,
+                    &task.requested_goal,
+                    &task.requested_constraints,
+                    &task.priority_hint,
+                    &task.risk_hint,
+                    &task.requested_mode,
+                    &task.observed_at_utc,
+                    &task.observed_at_local,
+                    &task.timezone,
+                    &task.node_id,
+                    &task.status,
+                    &task.accepted_by,
+                    &task.accepted_at_utc,
+                    &task.queue_state,
+                    &task.next_action,
+                    &task.summary,
+                    &task.intent_payload,
+                    &task.intent_payload_hash,
+                    &dispatch_request_json,
+                    &latest_execution_result_json,
+                ],
+            )
+            .await;
+
+        if let Err(error) = insert_result {
+            if let Some(db_error) = error.as_db_error()
+                && db_error.code() == &SqlState::UNIQUE_VIOLATION
+            {
+                let row = tx
+                    .query_one(
+                        "SELECT * FROM control_tasks WHERE intent_id = $1",
+                        &[&task.intent_id],
+                    )
+                    .await?;
+                let existing = control_task_from_summary(control_task_summary_from_row(&row))?;
+                tx.commit().await?;
+                return Ok(
+                    if existing.intent_payload_hash == task.intent_payload_hash {
+                        ControlTaskAcceptance::Existing(existing)
+                    } else {
+                        ControlTaskAcceptance::Conflict(existing)
+                    },
+                );
+            }
+            return Err(DatabaseError::Query(error.to_string()));
+        }
+
+        tx.execute(
+            r#"
+            INSERT INTO control_task_events (
+                event_id, parent_event_id, task_id, event_type, producer_type,
+                producer_id, seq, attempt, causation_id, correlation_id,
+                observed_at_utc, observed_at_local, timezone, node_id, payload_json
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9, $10,
+                $11, $12, $13, $14, $15
+            )
+            "#,
+            &[
+                &accepted_event.event_id,
+                &accepted_event.parent_event_id,
+                &accepted_event.task_id,
+                &accepted_event.event_type,
+                &accepted_event.producer_type,
+                &accepted_event.producer_id,
+                &accepted_event.seq,
+                &accepted_event.attempt,
+                &accepted_event.causation_id,
+                &accepted_event.correlation_id,
+                &accepted_event.observed_at_utc,
+                &accepted_event.observed_at_local,
+                &accepted_event.timezone,
+                &accepted_event.node_id,
+                &accepted_event.payload,
+            ],
+        )
+        .await?;
+
+        tx.execute(
+            r#"
+            INSERT INTO control_tree_tasks (
+                task_id, root_task_id, parent_task_id, title, goal, status, priority,
+                requested_mode, source_system, channel_id, external_thread_id, user_id,
+                project_id, session_id, node_id, created_at_utc, updated_at_utc,
+                started_at_utc, completed_at_utc, cancelled_at_utc, suspended_at_utc,
+                last_error, summary, retry_count, current_assignment_id, is_required
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10, $11, $12,
+                $13, $14, $15, $16, $17,
+                $18, $19, $20, $21,
+                $22, $23, $24, $25, $26
+            )
+            "#,
+            &[
+                &root_tree_task.task_id,
+                &root_tree_task.root_task_id,
+                &root_tree_task.parent_task_id,
+                &root_tree_task.title,
+                &root_tree_task.goal,
+                &root_tree_task.status.as_str(),
+                &root_tree_task.priority,
+                &root_tree_task.requested_mode,
+                &root_tree_task.source_system,
+                &root_tree_task.channel_id,
+                &root_tree_task.external_thread_id,
+                &root_tree_task.user_id,
+                &root_tree_task.project_id,
+                &root_tree_task.session_id,
+                &root_tree_task.node_id,
+                &root_tree_task.created_at_utc,
+                &root_tree_task.updated_at_utc,
+                &root_tree_task.started_at_utc,
+                &root_tree_task.completed_at_utc,
+                &root_tree_task.cancelled_at_utc,
+                &root_tree_task.suspended_at_utc,
+                &root_tree_task.last_error,
+                &root_tree_task.summary,
+                &root_tree_task.retry_count,
+                &root_tree_task.current_assignment_id,
+                &root_tree_task.is_required,
+            ],
+        )
+        .await?;
+
+        let root_tree_seq: i64 = tx
+            .query_one(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM control_task_tree_events WHERE root_task_id = $1",
+                &[&root_tree_event.root_task_id],
+            )
+            .await?
+            .get("seq");
+        tx.execute(
+            r#"
+            INSERT INTO control_task_tree_events (
+                event_id, root_task_id, task_id, assignment_id, attempt_id, event_type,
+                from_state, to_state, payload_json, created_at_utc, seq
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10, $11
+            )
+            "#,
+            &[
+                &root_tree_event.event_id,
+                &root_tree_event.root_task_id,
+                &root_tree_event.task_id,
+                &root_tree_event.assignment_id,
+                &root_tree_event.attempt_id,
+                &root_tree_event.event_type,
+                &root_tree_event.from_state,
+                &root_tree_event.to_state,
+                &root_tree_event.payload,
+                &root_tree_event.created_at_utc,
+                &root_tree_seq,
+            ],
+        )
+        .await?;
+
+        tx.commit().await?;
+        Ok(ControlTaskAcceptance::Inserted(task.clone()))
+    }
+
+    pub async fn get_control_task_by_intent_id(
+        &self,
+        intent_id: &str,
+    ) -> Result<Option<ControlTaskRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let row = conn
+            .query_opt(
+                "SELECT * FROM control_tasks WHERE intent_id = $1",
+                &[&intent_id],
+            )
+            .await?;
+        row.map(|row| control_task_from_summary(control_task_summary_from_row(&row)))
+            .transpose()
+    }
+
+    pub async fn list_control_task_events(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<TaskEventRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let rows = conn
+            .query(
+                r#"
+                SELECT event_id, parent_event_id, task_id, event_type, producer_type,
+                       producer_id, seq, attempt, causation_id, correlation_id,
+                       observed_at_utc, observed_at_local, timezone, node_id, payload_json
+                FROM control_task_events
+                WHERE task_id = $1
+                ORDER BY seq ASC, event_id ASC
+                "#,
+                &[&task_id],
+            )
+            .await?;
+
+        Ok(rows
+            .iter()
+            .map(|row| TaskEventRecord {
+                event_id: row.get("event_id"),
+                parent_event_id: row.get("parent_event_id"),
+                task_id: row.get("task_id"),
+                event_type: row.get("event_type"),
+                producer_type: row.get("producer_type"),
+                producer_id: row.get("producer_id"),
+                seq: row.get("seq"),
+                attempt: row.get("attempt"),
+                causation_id: row.get("causation_id"),
+                correlation_id: row.get("correlation_id"),
+                observed_at_utc: row.get("observed_at_utc"),
+                observed_at_local: row.get("observed_at_local"),
+                timezone: row.get("timezone"),
+                node_id: row.get("node_id"),
+                payload: row.get("payload_json"),
+            })
+            .collect())
+    }
+
+    pub async fn insert_control_tree_task(
+        &self,
+        task: &ControlTreeTaskRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        tx.execute(
+            r#"
+            INSERT INTO control_tree_tasks (
+                task_id, root_task_id, parent_task_id, title, goal, status, priority,
+                requested_mode, source_system, channel_id, external_thread_id, user_id,
+                project_id, session_id, node_id, created_at_utc, updated_at_utc,
+                started_at_utc, completed_at_utc, cancelled_at_utc, suspended_at_utc,
+                last_error, summary, retry_count, current_assignment_id, is_required
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6, $7,
+                $8, $9, $10, $11, $12,
+                $13, $14, $15, $16, $17,
+                $18, $19, $20, $21,
+                $22, $23, $24, $25, $26
+            )
+            "#,
+            &[
+                &task.task_id,
+                &task.root_task_id,
+                &task.parent_task_id,
+                &task.title,
+                &task.goal,
+                &task.status.as_str(),
+                &task.priority,
+                &task.requested_mode,
+                &task.source_system,
+                &task.channel_id,
+                &task.external_thread_id,
+                &task.user_id,
+                &task.project_id,
+                &task.session_id,
+                &task.node_id,
+                &task.created_at_utc,
+                &task.updated_at_utc,
+                &task.started_at_utc,
+                &task.completed_at_utc,
+                &task.cancelled_at_utc,
+                &task.suspended_at_utc,
+                &task.last_error,
+                &task.summary,
+                &task.retry_count,
+                &task.current_assignment_id,
+                &task.is_required,
+            ],
+        )
+        .await?;
+        self.append_control_tree_event_tx(&tx, event).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn update_control_tree_task(
+        &self,
+        task: &ControlTreeTaskRecord,
+    ) -> Result<(), DatabaseError> {
+        let conn = self.conn().await?;
+        conn.execute(
+            r#"
+            UPDATE control_tree_tasks
+            SET root_task_id = $2,
+                parent_task_id = $3,
+                title = $4,
+                goal = $5,
+                status = $6,
+                priority = $7,
+                requested_mode = $8,
+                source_system = $9,
+                channel_id = $10,
+                external_thread_id = $11,
+                user_id = $12,
+                project_id = $13,
+                session_id = $14,
+                node_id = $15,
+                created_at_utc = $16,
+                updated_at_utc = $17,
+                started_at_utc = $18,
+                completed_at_utc = $19,
+                cancelled_at_utc = $20,
+                suspended_at_utc = $21,
+                last_error = $22,
+                summary = $23,
+                retry_count = $24,
+                current_assignment_id = $25,
+                is_required = $26
+            WHERE task_id = $1
+            "#,
+            &[
+                &task.task_id,
+                &task.root_task_id,
+                &task.parent_task_id,
+                &task.title,
+                &task.goal,
+                &task.status.as_str(),
+                &task.priority,
+                &task.requested_mode,
+                &task.source_system,
+                &task.channel_id,
+                &task.external_thread_id,
+                &task.user_id,
+                &task.project_id,
+                &task.session_id,
+                &task.node_id,
+                &task.created_at_utc,
+                &task.updated_at_utc,
+                &task.started_at_utc,
+                &task.completed_at_utc,
+                &task.cancelled_at_utc,
+                &task.suspended_at_utc,
+                &task.last_error,
+                &task.summary,
+                &task.retry_count,
+                &task.current_assignment_id,
+                &task.is_required,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn get_control_tree_task(
+        &self,
+        task_id: &str,
+    ) -> Result<Option<ControlTreeTaskRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let row = conn
+            .query_opt(
+                "SELECT * FROM control_tree_tasks WHERE task_id = $1",
+                &[&task_id],
+            )
+            .await?;
+        row.map(|row| control_tree_task_from_row(&row)).transpose()
+    }
+
+    pub async fn list_control_tree_tasks(
+        &self,
+        root_task_id: &str,
+    ) -> Result<Vec<ControlTreeTaskRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let rows = conn
+            .query(
+                "SELECT * FROM control_tree_tasks WHERE root_task_id = $1 ORDER BY created_at_utc ASC, task_id ASC",
+                &[&root_task_id],
+            )
+            .await?;
+        rows.iter()
+            .map(control_tree_task_from_row)
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    pub async fn insert_control_task_assignment(
+        &self,
+        assignment: &ControlTaskAssignmentRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        tx.execute(
+            r#"
+            INSERT INTO control_task_assignments (
+                assignment_id, task_id, assignee_type, assignee_id, status,
+                claimed_at_utc, released_at_utc, created_at_utc, updated_at_utc
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9
+            )
+            "#,
+            &[
+                &assignment.assignment_id,
+                &assignment.task_id,
+                &assignment.assignee_type,
+                &assignment.assignee_id,
+                &assignment.status.as_str(),
+                &assignment.claimed_at_utc,
+                &assignment.released_at_utc,
+                &assignment.created_at_utc,
+                &assignment.updated_at_utc,
+            ],
+        )
+        .await?;
+        self.append_control_tree_event_tx(&tx, event).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn update_control_task_assignment(
+        &self,
+        assignment: &ControlTaskAssignmentRecord,
+    ) -> Result<(), DatabaseError> {
+        let conn = self.conn().await?;
+        conn.execute(
+            r#"
+            UPDATE control_task_assignments
+            SET task_id = $2,
+                assignee_type = $3,
+                assignee_id = $4,
+                status = $5,
+                claimed_at_utc = $6,
+                released_at_utc = $7,
+                created_at_utc = $8,
+                updated_at_utc = $9
+            WHERE assignment_id = $1
+            "#,
+            &[
+                &assignment.assignment_id,
+                &assignment.task_id,
+                &assignment.assignee_type,
+                &assignment.assignee_id,
+                &assignment.status.as_str(),
+                &assignment.claimed_at_utc,
+                &assignment.released_at_utc,
+                &assignment.created_at_utc,
+                &assignment.updated_at_utc,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_control_task_assignments(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<ControlTaskAssignmentRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let rows = conn
+            .query(
+                "SELECT * FROM control_task_assignments WHERE task_id = $1 ORDER BY created_at_utc ASC, assignment_id ASC",
+                &[&task_id],
+            )
+            .await?;
+        rows.iter()
+            .map(control_assignment_from_row)
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    pub async fn insert_control_task_attempt(
+        &self,
+        attempt: &ControlTaskAttemptRecord,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        tx.execute(
+            r#"
+            INSERT INTO control_task_attempts (
+                attempt_id, task_id, assignment_id, attempt_index, status,
+                started_at_utc, completed_at_utc, failure_code, failure_detail,
+                retryable, artifacts_json, evidence_json, created_at_utc, updated_at_utc
+            ) VALUES (
+                $1, $2, $3, $4, $5,
+                $6, $7, $8, $9,
+                $10, $11, $12, $13, $14
+            )
+            "#,
+            &[
+                &attempt.attempt_id,
+                &attempt.task_id,
+                &attempt.assignment_id,
+                &attempt.attempt_index,
+                &attempt.status.as_str(),
+                &attempt.started_at_utc,
+                &attempt.completed_at_utc,
+                &attempt.failure_code,
+                &attempt.failure_detail,
+                &attempt.retryable,
+                &attempt.artifacts_json,
+                &attempt.evidence_json,
+                &attempt.created_at_utc,
+                &attempt.updated_at_utc,
+            ],
+        )
+        .await?;
+        self.append_control_tree_event_tx(&tx, event).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn update_control_task_attempt(
+        &self,
+        attempt: &ControlTaskAttemptRecord,
+    ) -> Result<(), DatabaseError> {
+        let conn = self.conn().await?;
+        conn.execute(
+            r#"
+            UPDATE control_task_attempts
+            SET task_id = $2,
+                assignment_id = $3,
+                attempt_index = $4,
+                status = $5,
+                started_at_utc = $6,
+                completed_at_utc = $7,
+                failure_code = $8,
+                failure_detail = $9,
+                retryable = $10,
+                artifacts_json = $11,
+                evidence_json = $12,
+                created_at_utc = $13,
+                updated_at_utc = $14
+            WHERE attempt_id = $1
+            "#,
+            &[
+                &attempt.attempt_id,
+                &attempt.task_id,
+                &attempt.assignment_id,
+                &attempt.attempt_index,
+                &attempt.status.as_str(),
+                &attempt.started_at_utc,
+                &attempt.completed_at_utc,
+                &attempt.failure_code,
+                &attempt.failure_detail,
+                &attempt.retryable,
+                &attempt.artifacts_json,
+                &attempt.evidence_json,
+                &attempt.created_at_utc,
+                &attempt.updated_at_utc,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    pub async fn list_control_task_attempts(
+        &self,
+        task_id: &str,
+    ) -> Result<Vec<ControlTaskAttemptRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let rows = conn
+            .query(
+                "SELECT * FROM control_task_attempts WHERE task_id = $1 ORDER BY attempt_index ASC, attempt_id ASC",
+                &[&task_id],
+            )
+            .await?;
+        rows.iter()
+            .map(control_attempt_from_row)
+            .collect::<Result<Vec<_>, _>>()
+    }
+
+    pub async fn append_control_task_tree_event(
+        &self,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        let mut conn = self.conn().await?;
+        let tx = conn.transaction().await?;
+        self.append_control_tree_event_tx(&tx, event).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    pub async fn list_control_task_tree_events(
+        &self,
+        root_task_id: &str,
+    ) -> Result<Vec<ControlTaskTreeEventRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let rows = conn
+            .query(
+                "SELECT * FROM control_task_tree_events WHERE root_task_id = $1 ORDER BY seq ASC, event_id ASC",
+                &[&root_task_id],
+            )
+            .await?;
+        Ok(rows.iter().map(control_tree_event_from_row).collect())
+    }
+
+    pub async fn update_control_task_record_from_tree(
+        &self,
+        task_id: &str,
+        status: &str,
+        queue_state: &str,
+        next_action: &str,
+        summary: &str,
+        latest_execution_result: &Option<ExecutionResult>,
+    ) -> Result<(), DatabaseError> {
+        let conn = self.conn().await?;
+        let latest_execution_result_json = latest_execution_result
+            .as_ref()
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|e| DatabaseError::Serialization(e.to_string()))?;
+        conn.execute(
+            r#"
+            UPDATE control_tasks
+            SET status = $2,
+                queue_state = $3,
+                next_action = $4,
+                summary = $5,
+                latest_execution_result_json = $6
+            WHERE task_id = $1
+            "#,
+            &[
+                &task_id,
+                &status,
+                &queue_state,
+                &next_action,
+                &summary,
+                &latest_execution_result_json,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn append_control_tree_event_tx(
+        &self,
+        tx: &tokio_postgres::Transaction<'_>,
+        event: &ControlTaskTreeEventRecord,
+    ) -> Result<(), DatabaseError> {
+        let seq: i64 = if event.seq > 0 {
+            event.seq
+        } else {
+            tx.query_one(
+                "SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM control_task_tree_events WHERE root_task_id = $1",
+                &[&event.root_task_id],
+            )
+            .await?
+            .get("seq")
+        };
+        tx.execute(
+            r#"
+            INSERT INTO control_task_tree_events (
+                event_id, root_task_id, task_id, assignment_id, attempt_id, event_type,
+                from_state, to_state, payload_json, created_at_utc, seq
+            ) VALUES (
+                $1, $2, $3, $4, $5, $6,
+                $7, $8, $9, $10, $11
+            )
+            "#,
+            &[
+                &event.event_id,
+                &event.root_task_id,
+                &event.task_id,
+                &event.assignment_id,
+                &event.attempt_id,
+                &event.event_type,
+                &event.from_state,
+                &event.to_state,
+                &event.payload,
+                &event.created_at_utc,
+                &seq,
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// Insert a new sandbox job into `agent_jobs`.
     pub async fn save_sandbox_job(&self, job: &SandboxJobRecord) -> Result<(), DatabaseError> {
         let conn = self.conn().await?;
