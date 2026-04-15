@@ -48,7 +48,7 @@ done
 deploy_prepare_runtime_dirs
 mkdir -p "${RELEASES_DIR}"
 
-echo "==> cargo build"
+echo "==> cargo build" >&2
 (
   cd "${REPO_ROOT}"
   CARGO_TARGET_DIR="${TARGET_DIR}" cargo build
