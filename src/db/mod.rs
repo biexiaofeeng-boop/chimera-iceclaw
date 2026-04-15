@@ -569,6 +569,10 @@ pub trait ControlPlaneStore: Send + Sync {
         &self,
         root_task_id: &str,
     ) -> Result<Vec<ControlTreeTaskRecord>, DatabaseError>;
+    async fn list_control_tree_tasks_for_dispatcher(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ControlTreeTaskRecord>, DatabaseError>;
     async fn insert_control_task_assignment(
         &self,
         assignment: &ControlTaskAssignmentRecord,

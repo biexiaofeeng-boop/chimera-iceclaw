@@ -47,6 +47,7 @@ pub mod cli;
 pub mod config;
 pub mod context;
 pub mod control_plane;
+pub mod control_plane_dispatcher;
 pub mod db;
 pub mod document_extraction;
 pub mod error;

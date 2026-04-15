@@ -480,6 +480,13 @@ impl ControlPlaneStore for PgBackend {
         self.store.list_control_tree_tasks(root_task_id).await
     }
 
+    async fn list_control_tree_tasks_for_dispatcher(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ControlTreeTaskRecord>, DatabaseError> {
+        self.store.list_control_tree_tasks_for_dispatcher(limit).await
+    }
+
     async fn insert_control_task_assignment(
         &self,
         assignment: &ControlTaskAssignmentRecord,

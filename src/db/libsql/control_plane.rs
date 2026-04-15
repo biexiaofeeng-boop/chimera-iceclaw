@@ -723,6 +723,45 @@ impl ControlPlaneStore for LibSqlBackend {
         Ok(tasks)
     }
 
+    async fn list_control_tree_tasks_for_dispatcher(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ControlTreeTaskRecord>, DatabaseError> {
+        let conn = self.connect().await?;
+        let mut rows = conn
+            .query(
+                &format!(
+                    r#"
+                    SELECT {TREE_TASK_COLUMNS}
+                    FROM control_tree_tasks task
+                    WHERE task.status IN ('queued', 'running')
+                      AND NOT EXISTS (
+                          SELECT 1
+                          FROM control_tree_tasks child
+                          WHERE child.parent_task_id = task.task_id
+                      )
+                    ORDER BY
+                      CASE task.status WHEN 'running' THEN 0 ELSE 1 END,
+                      task.updated_at_utc ASC,
+                      task.task_id ASC
+                    LIMIT ?1
+                    "#
+                ),
+                params![limit],
+            )
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?;
+        let mut tasks = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| DatabaseError::Query(e.to_string()))?
+        {
+            tasks.push(decode_tree_task(&row)?);
+        }
+        Ok(tasks)
+    }
+
     async fn insert_control_task_assignment(
         &self,
         assignment: &ControlTaskAssignmentRecord,

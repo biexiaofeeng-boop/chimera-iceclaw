@@ -1244,6 +1244,36 @@ impl Store {
             .collect::<Result<Vec<_>, _>>()
     }
 
+    pub async fn list_control_tree_tasks_for_dispatcher(
+        &self,
+        limit: i64,
+    ) -> Result<Vec<ControlTreeTaskRecord>, DatabaseError> {
+        let conn = self.conn().await?;
+        let rows = conn
+            .query(
+                r#"
+                SELECT task.*
+                FROM control_tree_tasks task
+                WHERE task.status IN ('queued', 'running')
+                  AND NOT EXISTS (
+                      SELECT 1
+                      FROM control_tree_tasks child
+                      WHERE child.parent_task_id = task.task_id
+                  )
+                ORDER BY
+                  CASE task.status WHEN 'running' THEN 0 ELSE 1 END,
+                  task.updated_at_utc ASC,
+                  task.task_id ASC
+                LIMIT $1
+                "#,
+                &[&limit],
+            )
+            .await?;
+        rows.iter()
+            .map(control_tree_task_from_row)
+            .collect::<Result<Vec<_>, _>>()
+    }
+
     pub async fn insert_control_task_assignment(
         &self,
         assignment: &ControlTaskAssignmentRecord,

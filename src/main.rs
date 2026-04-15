@@ -896,6 +896,7 @@ async fn async_main() -> anyhow::Result<()> {
         .map(|r| r.http_interceptor());
     // Clone context_manager for the reaper before it's moved into Agent::new()
     let reaper_context_manager = Arc::clone(&components.context_manager);
+    let control_plane_db = components.db.clone();
 
     // Capture db reference for SIGHUP handler before it's moved into AgentDeps (Unix only)
     #[cfg(unix)]
@@ -981,6 +982,14 @@ async fn async_main() -> anyhow::Result<()> {
     // Prepare SIGHUP handler for hot-reloading HTTP webhook config
     // Broadcast channel for clean shutdown of background tasks
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+
+    if let Some(db) = control_plane_db.clone() {
+        let dispatcher = ironclaw::control_plane_dispatcher::ControlPlaneDispatcher::new(
+            db,
+            agent.scheduler(),
+        );
+        dispatcher.spawn(shutdown_tx.subscribe());
+    }
 
     #[cfg(unix)]
     {
