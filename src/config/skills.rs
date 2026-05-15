@@ -15,6 +15,8 @@ pub struct SkillsConfig {
     /// Directory containing registry-installed skills (default: ~/.ironclaw/installed_skills/).
     /// Skills here are loaded with `Installed` trust level and get read-only tool access.
     pub installed_dir: PathBuf,
+    /// Shared `chimera-skills` armory path for host-side contract ingestion.
+    pub shared_armory_dir: PathBuf,
     /// Maximum number of skills that can be active simultaneously.
     pub max_active_skills: usize,
     /// Maximum total context tokens allocated to skill prompts.
@@ -27,6 +29,9 @@ impl Default for SkillsConfig {
             enabled: true,
             local_dir: default_skills_dir(),
             installed_dir: default_installed_skills_dir(),
+            shared_armory_dir: PathBuf::from(
+                crate::skills::host_ingestion::DEFAULT_SHARED_ARMORY_DIR,
+            ),
             max_active_skills: 3,
             max_context_tokens: 4000,
         }
@@ -53,6 +58,12 @@ impl SkillsConfig {
             installed_dir: optional_env("SKILLS_INSTALLED_DIR")?
                 .map(PathBuf::from)
                 .unwrap_or_else(default_installed_skills_dir),
+            shared_armory_dir: optional_env("CHIMERA_SKILLS_ARMORY_DIR")?
+                .or(optional_env("NANOBOT_ARMORY_DIR")?)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    PathBuf::from(crate::skills::host_ingestion::DEFAULT_SHARED_ARMORY_DIR)
+                }),
             max_active_skills: parse_optional_env("SKILLS_MAX_ACTIVE", 3)?,
             max_context_tokens: parse_optional_env("SKILLS_MAX_CONTEXT_TOKENS", 4000)?,
         })

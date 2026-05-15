@@ -9,6 +9,7 @@ use clap::Subcommand;
 
 use crate::config::SkillsConfig;
 use crate::skills::catalog::SkillCatalog;
+use crate::skills::host_ingestion::SharedSkillsHost;
 use crate::skills::{SkillRegistry, SkillSource};
 
 #[derive(Subcommand, Debug, Clone)]
@@ -43,6 +44,20 @@ pub enum SkillsCommand {
         #[arg(long)]
         json: bool,
     },
+
+    /// Inspect shared chimera-skills armory readiness
+    InspectShared {
+        /// Skill id
+        name: String,
+
+        /// Override shared armory path
+        #[arg(long, env = "CHIMERA_SKILLS_ARMORY_DIR")]
+        armory_dir: Option<std::path::PathBuf>,
+
+        /// Output as JSON
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Run the skills CLI subcommand.
@@ -63,6 +78,11 @@ pub async fn run_skills_command(
         SkillsCommand::List { verbose, json } => cmd_list(&config, verbose, json).await,
         SkillsCommand::Search { query, json } => cmd_search(&query, json).await,
         SkillsCommand::Info { name, json } => cmd_info(&config, &name, json).await,
+        SkillsCommand::InspectShared {
+            name,
+            armory_dir,
+            json,
+        } => cmd_inspect_shared(&config, &name, armory_dir.as_deref(), json).await,
     }
 }
 
@@ -324,6 +344,77 @@ async fn cmd_info(config: &SkillsConfig, name: &str, json: bool) -> anyhow::Resu
         }
     }
 
+    Ok(())
+}
+
+async fn cmd_inspect_shared(
+    config: &SkillsConfig,
+    name: &str,
+    armory_dir: Option<&Path>,
+    json: bool,
+) -> anyhow::Result<()> {
+    let active_armory_path = armory_dir
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| config.shared_armory_dir.clone());
+    let host = SharedSkillsHost::new(active_armory_path);
+    let Some(record) = host.inspect(name).await? else {
+        anyhow::bail!(
+            "Shared skill '{}' not found in {}",
+            name,
+            host.armory_dir().display()
+        );
+    };
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&record)?);
+        return Ok(());
+    }
+
+    println!("Shared skill: {}", record.id);
+    println!("  Display:           {}", record.display_name);
+    println!("  Owner:             {}", record.owner);
+    println!("  Category:          {}", record.category);
+    println!("  Risk:              {}", record.risk_level);
+    println!("  Readiness:         {:?}", record.readiness);
+    if !record.reason.is_empty() {
+        println!("  Reason:            {}", record.reason);
+    }
+    println!("  Active armory path: {}", record.active_armory_path);
+    println!(
+        "  Requires services: {}",
+        if record.requirements.services.is_empty() {
+            "-".to_string()
+        } else {
+            record.requirements.services.join(", ")
+        }
+    );
+    if record.service_endpoints.is_empty() {
+        println!("  Service endpoints: -");
+    } else {
+        println!("  Service endpoints:");
+        for service in &record.service_endpoints {
+            println!(
+                "    - {} required={} readiness={:?} probe={} fallback={} reason={}",
+                service.id,
+                service.required,
+                service.readiness,
+                service.probe_kind,
+                if service.fallback_mode.is_empty() {
+                    "-"
+                } else {
+                    &service.fallback_mode
+                },
+                if service.reason.is_empty() {
+                    "-"
+                } else {
+                    &service.reason
+                }
+            );
+        }
+    }
+    if !record.fallback_hint.is_empty() {
+        println!("  Fallback hint:     {}", record.fallback_hint);
+    }
     Ok(())
 }
 

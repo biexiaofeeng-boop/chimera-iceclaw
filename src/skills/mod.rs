@@ -17,11 +17,13 @@
 pub mod attenuation;
 pub mod catalog;
 pub mod gating;
+pub mod host_ingestion;
 pub mod parser;
 pub mod registry;
 pub mod selector;
 
 pub use attenuation::{AttenuationResult, attenuate_tools};
+pub use host_ingestion::{SharedSkillsHost, SkillReadinessRecord};
 pub use registry::SkillRegistry;
 pub use selector::prefilter_skills;
 
