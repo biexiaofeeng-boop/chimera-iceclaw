@@ -74,7 +74,10 @@ impl ControlPlaneDispatcher {
         let reconciled =
             reconcile_running_tasks(Arc::clone(&self.db), &self.manager, self.batch_size).await;
         if reconciled > 0 {
-            tracing::info!(count = reconciled, "Control-plane dispatcher reconciled jobs");
+            tracing::info!(
+                count = reconciled,
+                "Control-plane dispatcher reconciled jobs"
+            );
         }
     }
 
@@ -359,13 +362,19 @@ async fn latest_active_attempt_id(db: &dyn Database, task_id: &str) -> Option<St
         .and_then(|attempts| {
             attempts
                 .into_iter()
-                .filter(|attempt| attempt.status == crate::control_plane::ControlAttemptState::Started)
+                .filter(|attempt| {
+                    attempt.status == crate::control_plane::ControlAttemptState::Started
+                })
                 .max_by_key(|attempt| attempt.attempt_index)
                 .map(|attempt| attempt.attempt_id)
         })
 }
 
-fn completion_summary(task: &ControlTreeTaskRecord, job_id: Uuid, events: &[JobEventRecord]) -> String {
+fn completion_summary(
+    task: &ControlTreeTaskRecord,
+    job_id: Uuid,
+    events: &[JobEventRecord],
+) -> String {
     extract_latest_message(events)
         .or_else(|| extract_latest_result_message(events))
         .map(|text| truncate_chars(text.trim(), COMPLETION_SUMMARY_LIMIT))
@@ -490,13 +499,11 @@ mod tests {
             .await
             .unwrap();
 
-        let dispatched = dispatch_pending_tasks_with_launcher(
-            db.clone(),
-            &manager,
-            8,
-            |_task| async { Ok(Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap()) },
-        )
-        .await;
+        let dispatched =
+            dispatch_pending_tasks_with_launcher(db.clone(), &manager, 8, |_task| async {
+                Ok(Uuid::parse_str("aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa").unwrap())
+            })
+            .await;
 
         assert_eq!(dispatched, 1);
 
@@ -522,7 +529,10 @@ mod tests {
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa"
         );
 
-        let attempts = db.list_control_task_attempts(&receipt.task_id).await.unwrap();
+        let attempts = db
+            .list_control_task_attempts(&receipt.task_id)
+            .await
+            .unwrap();
         assert_eq!(attempts.len(), 1);
         assert_eq!(attempts[0].status.as_str(), "started");
     }
@@ -577,10 +587,11 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(task.status, ControlTaskState::Done);
-        assert!(task
-            .summary
-            .unwrap_or_default()
-            .contains("example.com 是文档示例保留域名"));
+        assert!(
+            task.summary
+                .unwrap_or_default()
+                .contains("example.com 是文档示例保留域名")
+        );
     }
 
     #[cfg(feature = "libsql")]
@@ -625,9 +636,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(task.status, ControlTaskState::Failed);
-        assert!(task
-            .last_error
-            .unwrap_or_default()
-            .contains("network timeout"));
+        assert!(
+            task.last_error
+                .unwrap_or_default()
+                .contains("network timeout")
+        );
     }
 }

@@ -984,10 +984,8 @@ async fn async_main() -> anyhow::Result<()> {
     let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
 
     if let Some(db) = control_plane_db.clone() {
-        let dispatcher = ironclaw::control_plane_dispatcher::ControlPlaneDispatcher::new(
-            db,
-            agent.scheduler(),
-        );
+        let dispatcher =
+            ironclaw::control_plane_dispatcher::ControlPlaneDispatcher::new(db, agent.scheduler());
         dispatcher.spawn(shutdown_tx.subscribe());
     }
 
