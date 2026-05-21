@@ -19,7 +19,8 @@ use crate::context::{ActionRecord, JobContext, JobState};
 use crate::control_plane::{
     ControlAssignmentStatus, ControlAttemptState, ControlTaskAcceptance,
     ControlTaskAssignmentRecord, ControlTaskAttemptRecord, ControlTaskRecord, ControlTaskState,
-    ControlTaskTreeEventRecord, ControlTreeTaskRecord, ExecutionResult, TaskEventRecord,
+    ControlTaskTreeEventRecord, ControlTerminalCategory, ControlTreeTaskRecord, ExecutionResult,
+    TaskEventRecord,
 };
 #[cfg(feature = "postgres")]
 use crate::error::DatabaseError;
@@ -699,6 +700,12 @@ fn parse_attempt_state(value: &str) -> Result<ControlAttemptState, DatabaseError
 }
 
 #[cfg(feature = "postgres")]
+fn parse_terminal_category(value: &str) -> Result<ControlTerminalCategory, DatabaseError> {
+    ControlTerminalCategory::from_str(value)
+        .ok_or_else(|| DatabaseError::Query(format!("Unknown terminal category value: {value}")))
+}
+
+#[cfg(feature = "postgres")]
 fn control_tree_task_from_row(
     row: &tokio_postgres::Row,
 ) -> Result<ControlTreeTaskRecord, DatabaseError> {
@@ -729,6 +736,38 @@ fn control_tree_task_from_row(
         retry_count: row.get("retry_count"),
         current_assignment_id: row.get("current_assignment_id"),
         is_required: row.get("is_required"),
+        source_trace_id: row.try_get("source_trace_id").ok().flatten(),
+        normalized_goal: row
+            .try_get::<_, Option<String>>("normalized_goal")
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| row.get("goal")),
+        accepted_mode: row.try_get("accepted_mode").ok().flatten(),
+        required_capabilities: row
+            .try_get::<_, serde_json::Value>("required_capabilities_json")
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default(),
+        latest_attempt_id: row.try_get("latest_attempt_id").ok().flatten(),
+        terminal_category: row
+            .try_get::<_, Option<String>>("terminal_category")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(parse_terminal_category)
+            .transpose()?,
+        terminal_reason: row.try_get("terminal_reason").ok().flatten(),
+        retry_policy: row
+            .try_get::<_, serde_json::Value>("retry_policy_json")
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default(),
+        final_evidence_json: row
+            .try_get("final_evidence_json")
+            .unwrap_or_else(|_| serde_json::json!([])),
+        final_summary_json: row
+            .try_get("final_summary_json")
+            .unwrap_or_else(|_| serde_json::json!({})),
     })
 }
 
@@ -746,6 +785,19 @@ fn control_assignment_from_row(
         released_at_utc: row.get("released_at_utc"),
         created_at_utc: row.get("created_at_utc"),
         updated_at_utc: row.get("updated_at_utc"),
+        required_capabilities: row
+            .try_get::<_, serde_json::Value>("required_capabilities_json")
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default(),
+        readiness_snapshot_json: row
+            .try_get("readiness_snapshot_json")
+            .unwrap_or_else(|_| serde_json::json!([])),
+        retry_policy: row
+            .try_get::<_, serde_json::Value>("retry_policy_json")
+            .ok()
+            .and_then(|value| serde_json::from_value(value).ok())
+            .unwrap_or_default(),
     })
 }
 
@@ -768,6 +820,14 @@ fn control_attempt_from_row(
         evidence_json: row.get("evidence_json"),
         created_at_utc: row.get("created_at_utc"),
         updated_at_utc: row.get("updated_at_utc"),
+        terminal_category: row
+            .try_get::<_, Option<String>>("terminal_category")
+            .ok()
+            .flatten()
+            .as_deref()
+            .map(parse_terminal_category)
+            .transpose()?,
+        recovery_action: row.try_get("recovery_action").ok().flatten(),
     })
 }
 
@@ -955,13 +1015,19 @@ impl Store {
                 requested_mode, source_system, channel_id, external_thread_id, user_id,
                 project_id, session_id, node_id, created_at_utc, updated_at_utc,
                 started_at_utc, completed_at_utc, cancelled_at_utc, suspended_at_utc,
-                last_error, summary, retry_count, current_assignment_id, is_required
+                last_error, summary, retry_count, current_assignment_id, is_required,
+                source_trace_id, normalized_goal, accepted_mode, required_capabilities_json,
+                latest_attempt_id, terminal_category, terminal_reason, retry_policy_json,
+                final_evidence_json, final_summary_json
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
                 $8, $9, $10, $11, $12,
                 $13, $14, $15, $16, $17,
                 $18, $19, $20, $21,
-                $22, $23, $24, $25, $26
+                $22, $23, $24, $25, $26,
+                $27, $28, $29, $30,
+                $31, $32, $33, $34,
+                $35, $36
             )
             "#,
             &[
@@ -991,6 +1057,19 @@ impl Store {
                 &root_tree_task.retry_count,
                 &root_tree_task.current_assignment_id,
                 &root_tree_task.is_required,
+                &root_tree_task.source_trace_id,
+                &root_tree_task.normalized_goal,
+                &root_tree_task.accepted_mode,
+                &serde_json::json!(root_tree_task.required_capabilities),
+                &root_tree_task.latest_attempt_id,
+                &root_tree_task
+                    .terminal_category
+                    .map(|category| category.as_str()),
+                &root_tree_task.terminal_reason,
+                &serde_json::to_value(&root_tree_task.retry_policy)
+                    .map_err(|e| DatabaseError::Serialization(e.to_string()))?,
+                &root_tree_task.final_evidence_json,
+                &root_tree_task.final_summary_json,
             ],
         )
         .await?;
@@ -1102,13 +1181,19 @@ impl Store {
                 requested_mode, source_system, channel_id, external_thread_id, user_id,
                 project_id, session_id, node_id, created_at_utc, updated_at_utc,
                 started_at_utc, completed_at_utc, cancelled_at_utc, suspended_at_utc,
-                last_error, summary, retry_count, current_assignment_id, is_required
+                last_error, summary, retry_count, current_assignment_id, is_required,
+                source_trace_id, normalized_goal, accepted_mode, required_capabilities_json,
+                latest_attempt_id, terminal_category, terminal_reason, retry_policy_json,
+                final_evidence_json, final_summary_json
             ) VALUES (
                 $1, $2, $3, $4, $5, $6, $7,
                 $8, $9, $10, $11, $12,
                 $13, $14, $15, $16, $17,
                 $18, $19, $20, $21,
-                $22, $23, $24, $25, $26
+                $22, $23, $24, $25, $26,
+                $27, $28, $29, $30,
+                $31, $32, $33, $34,
+                $35, $36
             )
             "#,
             &[
@@ -1138,6 +1223,17 @@ impl Store {
                 &task.retry_count,
                 &task.current_assignment_id,
                 &task.is_required,
+                &task.source_trace_id,
+                &task.normalized_goal,
+                &task.accepted_mode,
+                &serde_json::json!(task.required_capabilities),
+                &task.latest_attempt_id,
+                &task.terminal_category.map(|category| category.as_str()),
+                &task.terminal_reason,
+                &serde_json::to_value(&task.retry_policy)
+                    .map_err(|e| DatabaseError::Serialization(e.to_string()))?,
+                &task.final_evidence_json,
+                &task.final_summary_json,
             ],
         )
         .await?;
@@ -1178,7 +1274,17 @@ impl Store {
                 summary = $23,
                 retry_count = $24,
                 current_assignment_id = $25,
-                is_required = $26
+                is_required = $26,
+                source_trace_id = $27,
+                normalized_goal = $28,
+                accepted_mode = $29,
+                required_capabilities_json = $30,
+                latest_attempt_id = $31,
+                terminal_category = $32,
+                terminal_reason = $33,
+                retry_policy_json = $34,
+                final_evidence_json = $35,
+                final_summary_json = $36
             WHERE task_id = $1
             "#,
             &[
@@ -1208,6 +1314,17 @@ impl Store {
                 &task.retry_count,
                 &task.current_assignment_id,
                 &task.is_required,
+                &task.source_trace_id,
+                &task.normalized_goal,
+                &task.accepted_mode,
+                &serde_json::json!(task.required_capabilities),
+                &task.latest_attempt_id,
+                &task.terminal_category.map(|category| category.as_str()),
+                &task.terminal_reason,
+                &serde_json::to_value(&task.retry_policy)
+                    .map_err(|e| DatabaseError::Serialization(e.to_string()))?,
+                &task.final_evidence_json,
+                &task.final_summary_json,
             ],
         )
         .await?;
@@ -1285,10 +1402,12 @@ impl Store {
             r#"
             INSERT INTO control_task_assignments (
                 assignment_id, task_id, assignee_type, assignee_id, status,
-                claimed_at_utc, released_at_utc, created_at_utc, updated_at_utc
+                claimed_at_utc, released_at_utc, created_at_utc, updated_at_utc,
+                required_capabilities_json, readiness_snapshot_json, retry_policy_json
             ) VALUES (
                 $1, $2, $3, $4, $5,
-                $6, $7, $8, $9
+                $6, $7, $8, $9,
+                $10, $11, $12
             )
             "#,
             &[
@@ -1301,6 +1420,10 @@ impl Store {
                 &assignment.released_at_utc,
                 &assignment.created_at_utc,
                 &assignment.updated_at_utc,
+                &serde_json::json!(assignment.required_capabilities),
+                &assignment.readiness_snapshot_json,
+                &serde_json::to_value(&assignment.retry_policy)
+                    .map_err(|e| DatabaseError::Serialization(e.to_string()))?,
             ],
         )
         .await?;
@@ -1324,7 +1447,10 @@ impl Store {
                 claimed_at_utc = $6,
                 released_at_utc = $7,
                 created_at_utc = $8,
-                updated_at_utc = $9
+                updated_at_utc = $9,
+                required_capabilities_json = $10,
+                readiness_snapshot_json = $11,
+                retry_policy_json = $12
             WHERE assignment_id = $1
             "#,
             &[
@@ -1337,6 +1463,10 @@ impl Store {
                 &assignment.released_at_utc,
                 &assignment.created_at_utc,
                 &assignment.updated_at_utc,
+                &serde_json::json!(assignment.required_capabilities),
+                &assignment.readiness_snapshot_json,
+                &serde_json::to_value(&assignment.retry_policy)
+                    .map_err(|e| DatabaseError::Serialization(e.to_string()))?,
             ],
         )
         .await?;
@@ -1371,11 +1501,13 @@ impl Store {
             INSERT INTO control_task_attempts (
                 attempt_id, task_id, assignment_id, attempt_index, status,
                 started_at_utc, completed_at_utc, failure_code, failure_detail,
-                retryable, artifacts_json, evidence_json, created_at_utc, updated_at_utc
+                retryable, artifacts_json, evidence_json, created_at_utc, updated_at_utc,
+                terminal_category, recovery_action
             ) VALUES (
                 $1, $2, $3, $4, $5,
                 $6, $7, $8, $9,
-                $10, $11, $12, $13, $14
+                $10, $11, $12, $13, $14,
+                $15, $16
             )
             "#,
             &[
@@ -1393,6 +1525,8 @@ impl Store {
                 &attempt.evidence_json,
                 &attempt.created_at_utc,
                 &attempt.updated_at_utc,
+                &attempt.terminal_category.map(|category| category.as_str()),
+                &attempt.recovery_action,
             ],
         )
         .await?;
@@ -1421,7 +1555,9 @@ impl Store {
                 artifacts_json = $11,
                 evidence_json = $12,
                 created_at_utc = $13,
-                updated_at_utc = $14
+                updated_at_utc = $14,
+                terminal_category = $15,
+                recovery_action = $16
             WHERE attempt_id = $1
             "#,
             &[
@@ -1439,6 +1575,8 @@ impl Store {
                 &attempt.evidence_json,
                 &attempt.created_at_utc,
                 &attempt.updated_at_utc,
+                &attempt.terminal_category.map(|category| category.as_str()),
+                &attempt.recovery_action,
             ],
         )
         .await?;

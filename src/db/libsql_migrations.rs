@@ -940,6 +940,33 @@ CREATE INDEX IF NOT EXISTS idx_control_task_tree_events_root ON control_task_tre
 CREATE INDEX IF NOT EXISTS idx_control_task_tree_events_task ON control_task_tree_events(task_id, seq);
 "#,
     ),
+    (
+        17,
+        "task_runtime_truth",
+        r#"
+ALTER TABLE control_tree_tasks ADD COLUMN source_trace_id TEXT;
+ALTER TABLE control_tree_tasks ADD COLUMN normalized_goal TEXT;
+ALTER TABLE control_tree_tasks ADD COLUMN accepted_mode TEXT;
+ALTER TABLE control_tree_tasks ADD COLUMN required_capabilities_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE control_tree_tasks ADD COLUMN latest_attempt_id TEXT;
+ALTER TABLE control_tree_tasks ADD COLUMN terminal_category TEXT;
+ALTER TABLE control_tree_tasks ADD COLUMN terminal_reason TEXT;
+ALTER TABLE control_tree_tasks ADD COLUMN retry_policy_json TEXT NOT NULL DEFAULT '{}';
+ALTER TABLE control_tree_tasks ADD COLUMN final_evidence_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE control_tree_tasks ADD COLUMN final_summary_json TEXT NOT NULL DEFAULT '{}';
+UPDATE control_tree_tasks SET normalized_goal = goal WHERE normalized_goal IS NULL;
+CREATE INDEX IF NOT EXISTS idx_control_tree_tasks_terminal ON control_tree_tasks(terminal_category);
+CREATE INDEX IF NOT EXISTS idx_control_tree_tasks_latest_attempt ON control_tree_tasks(latest_attempt_id);
+
+ALTER TABLE control_task_assignments ADD COLUMN required_capabilities_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE control_task_assignments ADD COLUMN readiness_snapshot_json TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE control_task_assignments ADD COLUMN retry_policy_json TEXT NOT NULL DEFAULT '{}';
+
+ALTER TABLE control_task_attempts ADD COLUMN terminal_category TEXT;
+ALTER TABLE control_task_attempts ADD COLUMN recovery_action TEXT;
+CREATE INDEX IF NOT EXISTS idx_control_task_attempts_terminal ON control_task_attempts(terminal_category);
+"#,
+    ),
 ];
 
 /// Run incremental migrations that haven't been applied yet.

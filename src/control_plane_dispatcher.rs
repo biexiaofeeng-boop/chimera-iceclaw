@@ -148,6 +148,9 @@ where
                 ClaimTaskRequest {
                     assignee_type: DISPATCHER_ASSIGNEE_TYPE_AGENT_JOB.to_string(),
                     assignee_id: job_id.to_string(),
+                    required_capabilities: Vec::new(),
+                    readiness_snapshots: Vec::new(),
+                    retry_policy: None,
                 },
                 Some(Arc::clone(&db)),
             )
@@ -323,6 +326,7 @@ async fn reconcile_running_tasks(
                             failure_code: failure_code.to_string(),
                             failure_detail: detail,
                             retryable: job_ctx.state != JobState::Cancelled,
+                            error_category: Some(failure_code.to_string()),
                         },
                         Some(Arc::clone(&db)),
                     )

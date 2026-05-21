@@ -10,8 +10,8 @@ use super::{
 use crate::control_plane::{
     ControlAssignmentStatus, ControlAttemptState, ControlTaskAcceptance,
     ControlTaskAssignmentRecord, ControlTaskAttemptRecord, ControlTaskRecord, ControlTaskState,
-    ControlTaskTreeEventRecord, ControlTreeTaskRecord, DispatchRequest, ExecutionResult,
-    TaskEventRecord,
+    ControlTaskTreeEventRecord, ControlTerminalCategory, ControlTreeTaskRecord, DispatchRequest,
+    ExecutionResult, RetryPolicy, TaskEventRecord,
 };
 use crate::db::ControlPlaneStore;
 use crate::error::DatabaseError;
@@ -34,6 +34,10 @@ fn encode_execution_result(
         .map_err(|e| DatabaseError::Serialization(e.to_string()))
 }
 
+fn encode_retry_policy(value: &RetryPolicy) -> Result<String, DatabaseError> {
+    serde_json::to_string(value).map_err(|e| DatabaseError::Serialization(e.to_string()))
+}
+
 fn parse_task_state(value: &str) -> Result<ControlTaskState, DatabaseError> {
     ControlTaskState::from_str(value)
         .ok_or_else(|| DatabaseError::Query(format!("Unknown control task state value: {value}")))
@@ -47,6 +51,11 @@ fn parse_assignment_status(value: &str) -> Result<ControlAssignmentStatus, Datab
 fn parse_attempt_state(value: &str) -> Result<ControlAttemptState, DatabaseError> {
     ControlAttemptState::from_str(value)
         .ok_or_else(|| DatabaseError::Query(format!("Unknown attempt state value: {value}")))
+}
+
+fn parse_terminal_category(value: &str) -> Result<ControlTerminalCategory, DatabaseError> {
+    ControlTerminalCategory::from_str(value)
+        .ok_or_else(|| DatabaseError::Query(format!("Unknown terminal category value: {value}")))
 }
 
 fn decode_control_task(row: &libsql::Row) -> Result<ControlTaskRecord, DatabaseError> {
@@ -129,6 +138,19 @@ fn decode_tree_task(row: &libsql::Row) -> Result<ControlTreeTaskRecord, Database
         retry_count: get_i64(row, 23) as i32,
         current_assignment_id: get_opt_text(row, 24),
         is_required: get_opt_bool(row, 25).unwrap_or(true),
+        source_trace_id: get_opt_text(row, 26),
+        normalized_goal: get_opt_text(row, 27).unwrap_or_else(|| get_text(row, 4)),
+        accepted_mode: get_opt_text(row, 28),
+        required_capabilities: serde_json::from_value(get_json(row, 29)).unwrap_or_default(),
+        latest_attempt_id: get_opt_text(row, 30),
+        terminal_category: get_opt_text(row, 31)
+            .as_deref()
+            .map(parse_terminal_category)
+            .transpose()?,
+        terminal_reason: get_opt_text(row, 32),
+        retry_policy: serde_json::from_value(get_json(row, 33)).unwrap_or_default(),
+        final_evidence_json: get_json(row, 34),
+        final_summary_json: get_json(row, 35),
     })
 }
 
@@ -143,6 +165,9 @@ fn decode_assignment(row: &libsql::Row) -> Result<ControlTaskAssignmentRecord, D
         released_at_utc: get_opt_ts(row, 6),
         created_at_utc: get_ts(row, 7),
         updated_at_utc: get_ts(row, 8),
+        required_capabilities: serde_json::from_value(get_json(row, 9)).unwrap_or_default(),
+        readiness_snapshot_json: get_json(row, 10),
+        retry_policy: serde_json::from_value(get_json(row, 11)).unwrap_or_default(),
     })
 }
 
@@ -162,6 +187,11 @@ fn decode_attempt(row: &libsql::Row) -> Result<ControlTaskAttemptRecord, Databas
         evidence_json: get_json(row, 11),
         created_at_utc: get_ts(row, 12),
         updated_at_utc: get_ts(row, 13),
+        terminal_category: get_opt_text(row, 14)
+            .as_deref()
+            .map(parse_terminal_category)
+            .transpose()?,
+        recovery_action: get_opt_text(row, 15),
     })
 }
 
@@ -196,7 +226,10 @@ const TREE_TASK_COLUMNS: &str = "\
     requested_mode, source_system, channel_id, external_thread_id, user_id, \
     project_id, session_id, node_id, created_at_utc, updated_at_utc, \
     started_at_utc, completed_at_utc, cancelled_at_utc, suspended_at_utc, \
-    last_error, summary, retry_count, current_assignment_id, is_required";
+    last_error, summary, retry_count, current_assignment_id, is_required, \
+    source_trace_id, normalized_goal, accepted_mode, required_capabilities_json, \
+    latest_attempt_id, terminal_category, terminal_reason, retry_policy_json, \
+    final_evidence_json, final_summary_json";
 
 async fn next_tree_event_seq(
     conn: &libsql::Connection,
@@ -401,13 +434,19 @@ impl ControlPlaneStore for LibSqlBackend {
                     requested_mode, source_system, channel_id, external_thread_id, user_id,
                     project_id, session_id, node_id, created_at_utc, updated_at_utc,
                     started_at_utc, completed_at_utc, cancelled_at_utc, suspended_at_utc,
-                    last_error, summary, retry_count, current_assignment_id, is_required
+                    last_error, summary, retry_count, current_assignment_id, is_required,
+                    source_trace_id, normalized_goal, accepted_mode, required_capabilities_json,
+                    latest_attempt_id, terminal_category, terminal_reason, retry_policy_json,
+                    final_evidence_json, final_summary_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17,
                     ?18, ?19, ?20, ?21,
-                    ?22, ?23, ?24, ?25, ?26
+                    ?22, ?23, ?24, ?25, ?26,
+                    ?27, ?28, ?29, ?30,
+                    ?31, ?32, ?33, ?34,
+                    ?35, ?36
                 )
                 "#,
                 params![
@@ -437,6 +476,16 @@ impl ControlPlaneStore for LibSqlBackend {
                     root_tree_task.retry_count,
                     root_tree_task.current_assignment_id.as_deref(),
                     if root_tree_task.is_required { 1 } else { 0 },
+                    root_tree_task.source_trace_id.as_deref(),
+                    root_tree_task.normalized_goal.as_str(),
+                    root_tree_task.accepted_mode.as_deref(),
+                    encode_json(&serde_json::json!(root_tree_task.required_capabilities))?,
+                    root_tree_task.latest_attempt_id.as_deref(),
+                    root_tree_task.terminal_category.map(|c| c.as_str()),
+                    root_tree_task.terminal_reason.as_deref(),
+                    encode_retry_policy(&root_tree_task.retry_policy)?,
+                    encode_json(&root_tree_task.final_evidence_json)?,
+                    encode_json(&root_tree_task.final_summary_json)?,
                 ],
             )
             .await
@@ -550,13 +599,19 @@ impl ControlPlaneStore for LibSqlBackend {
                     requested_mode, source_system, channel_id, external_thread_id, user_id,
                     project_id, session_id, node_id, created_at_utc, updated_at_utc,
                     started_at_utc, completed_at_utc, cancelled_at_utc, suspended_at_utc,
-                    last_error, summary, retry_count, current_assignment_id, is_required
+                    last_error, summary, retry_count, current_assignment_id, is_required,
+                    source_trace_id, normalized_goal, accepted_mode, required_capabilities_json,
+                    latest_attempt_id, terminal_category, terminal_reason, retry_policy_json,
+                    final_evidence_json, final_summary_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6, ?7,
                     ?8, ?9, ?10, ?11, ?12,
                     ?13, ?14, ?15, ?16, ?17,
                     ?18, ?19, ?20, ?21,
-                    ?22, ?23, ?24, ?25, ?26
+                    ?22, ?23, ?24, ?25, ?26,
+                    ?27, ?28, ?29, ?30,
+                    ?31, ?32, ?33, ?34,
+                    ?35, ?36
                 )
                 "#,
                 params![
@@ -586,6 +641,16 @@ impl ControlPlaneStore for LibSqlBackend {
                     task.retry_count,
                     task.current_assignment_id.as_deref(),
                     if task.is_required { 1 } else { 0 },
+                    task.source_trace_id.as_deref(),
+                    task.normalized_goal.as_str(),
+                    task.accepted_mode.as_deref(),
+                    encode_json(&serde_json::json!(task.required_capabilities))?,
+                    task.latest_attempt_id.as_deref(),
+                    task.terminal_category.map(|c| c.as_str()),
+                    task.terminal_reason.as_deref(),
+                    encode_retry_policy(&task.retry_policy)?,
+                    encode_json(&task.final_evidence_json)?,
+                    encode_json(&task.final_summary_json)?,
                 ],
             )
             .await
@@ -639,7 +704,17 @@ impl ControlPlaneStore for LibSqlBackend {
                 summary = ?23,
                 retry_count = ?24,
                 current_assignment_id = ?25,
-                is_required = ?26
+                is_required = ?26,
+                source_trace_id = ?27,
+                normalized_goal = ?28,
+                accepted_mode = ?29,
+                required_capabilities_json = ?30,
+                latest_attempt_id = ?31,
+                terminal_category = ?32,
+                terminal_reason = ?33,
+                retry_policy_json = ?34,
+                final_evidence_json = ?35,
+                final_summary_json = ?36
             WHERE task_id = ?1
             "#,
             params![
@@ -669,6 +744,16 @@ impl ControlPlaneStore for LibSqlBackend {
                 task.retry_count,
                 task.current_assignment_id.as_deref(),
                 if task.is_required { 1 } else { 0 },
+                task.source_trace_id.as_deref(),
+                task.normalized_goal.as_str(),
+                task.accepted_mode.as_deref(),
+                encode_json(&serde_json::json!(task.required_capabilities))?,
+                task.latest_attempt_id.as_deref(),
+                task.terminal_category.map(|c| c.as_str()),
+                task.terminal_reason.as_deref(),
+                encode_retry_policy(&task.retry_policy)?,
+                encode_json(&task.final_evidence_json)?,
+                encode_json(&task.final_summary_json)?,
             ],
         )
         .await
@@ -776,10 +861,12 @@ impl ControlPlaneStore for LibSqlBackend {
                 r#"
                 INSERT INTO control_task_assignments (
                     assignment_id, task_id, assignee_type, assignee_id, status,
-                    claimed_at_utc, released_at_utc, created_at_utc, updated_at_utc
+                    claimed_at_utc, released_at_utc, created_at_utc, updated_at_utc,
+                    required_capabilities_json, readiness_snapshot_json, retry_policy_json
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
-                    ?6, ?7, ?8, ?9
+                    ?6, ?7, ?8, ?9,
+                    ?10, ?11, ?12
                 )
                 "#,
                 params![
@@ -792,6 +879,9 @@ impl ControlPlaneStore for LibSqlBackend {
                     fmt_opt_ts(&assignment.released_at_utc),
                     fmt_ts(&assignment.created_at_utc),
                     fmt_ts(&assignment.updated_at_utc),
+                    encode_json(&serde_json::json!(assignment.required_capabilities))?,
+                    encode_json(&assignment.readiness_snapshot_json)?,
+                    encode_retry_policy(&assignment.retry_policy)?,
                 ],
             )
             .await
@@ -827,7 +917,10 @@ impl ControlPlaneStore for LibSqlBackend {
                 claimed_at_utc = ?6,
                 released_at_utc = ?7,
                 created_at_utc = ?8,
-                updated_at_utc = ?9
+                updated_at_utc = ?9,
+                required_capabilities_json = ?10,
+                readiness_snapshot_json = ?11,
+                retry_policy_json = ?12
             WHERE assignment_id = ?1
             "#,
             params![
@@ -840,6 +933,9 @@ impl ControlPlaneStore for LibSqlBackend {
                 fmt_opt_ts(&assignment.released_at_utc),
                 fmt_ts(&assignment.created_at_utc),
                 fmt_ts(&assignment.updated_at_utc),
+                encode_json(&serde_json::json!(assignment.required_capabilities))?,
+                encode_json(&assignment.readiness_snapshot_json)?,
+                encode_retry_policy(&assignment.retry_policy)?,
             ],
         )
         .await
@@ -856,7 +952,8 @@ impl ControlPlaneStore for LibSqlBackend {
             .query(
                 r#"
                 SELECT assignment_id, task_id, assignee_type, assignee_id, status,
-                       claimed_at_utc, released_at_utc, created_at_utc, updated_at_utc
+                       claimed_at_utc, released_at_utc, created_at_utc, updated_at_utc,
+                       required_capabilities_json, readiness_snapshot_json, retry_policy_json
                 FROM control_task_assignments
                 WHERE task_id = ?1
                 ORDER BY created_at_utc ASC, assignment_id ASC
@@ -891,11 +988,13 @@ impl ControlPlaneStore for LibSqlBackend {
                 INSERT INTO control_task_attempts (
                     attempt_id, task_id, assignment_id, attempt_index, status,
                     started_at_utc, completed_at_utc, failure_code, failure_detail,
-                    retryable, artifacts_json, evidence_json, created_at_utc, updated_at_utc
+                    retryable, artifacts_json, evidence_json, created_at_utc, updated_at_utc,
+                    terminal_category, recovery_action
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, ?9,
-                    ?10, ?11, ?12, ?13, ?14
+                    ?10, ?11, ?12, ?13, ?14,
+                    ?15, ?16
                 )
                 "#,
                 params![
@@ -913,6 +1012,8 @@ impl ControlPlaneStore for LibSqlBackend {
                     encode_json(&attempt.evidence_json)?,
                     fmt_ts(&attempt.created_at_utc),
                     fmt_ts(&attempt.updated_at_utc),
+                    attempt.terminal_category.map(|c| c.as_str()),
+                    attempt.recovery_action.as_deref(),
                 ],
             )
             .await
@@ -953,7 +1054,9 @@ impl ControlPlaneStore for LibSqlBackend {
                 artifacts_json = ?11,
                 evidence_json = ?12,
                 created_at_utc = ?13,
-                updated_at_utc = ?14
+                updated_at_utc = ?14,
+                terminal_category = ?15,
+                recovery_action = ?16
             WHERE attempt_id = ?1
             "#,
             params![
@@ -971,6 +1074,8 @@ impl ControlPlaneStore for LibSqlBackend {
                 encode_json(&attempt.evidence_json)?,
                 fmt_ts(&attempt.created_at_utc),
                 fmt_ts(&attempt.updated_at_utc),
+                attempt.terminal_category.map(|c| c.as_str()),
+                attempt.recovery_action.as_deref(),
             ],
         )
         .await
@@ -988,7 +1093,8 @@ impl ControlPlaneStore for LibSqlBackend {
                 r#"
                 SELECT attempt_id, task_id, assignment_id, attempt_index, status,
                        started_at_utc, completed_at_utc, failure_code, failure_detail,
-                       retryable, artifacts_json, evidence_json, created_at_utc, updated_at_utc
+                       retryable, artifacts_json, evidence_json, created_at_utc, updated_at_utc,
+                       terminal_category, recovery_action
                 FROM control_task_attempts
                 WHERE task_id = ?1
                 ORDER BY attempt_index ASC, attempt_id ASC

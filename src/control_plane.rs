@@ -27,6 +27,10 @@ const CONTROL_TASK_TREE_EVENT_SUSPENDED: &str = "task.suspended";
 const CONTROL_TASK_TREE_EVENT_RESUMED: &str = "task.resumed";
 const CONTROL_TASK_TREE_EVENT_CANCELLED: &str = "task.cancelled";
 const CONTROL_TASK_TREE_EVENT_ROLLUP_UPDATED: &str = "task.rollup_updated";
+const CONTROL_TASK_TREE_EVENT_READINESS_BLOCKED: &str = "task.readiness_blocked";
+const CONTROL_TASK_TREE_EVENT_FINAL_SUMMARY: &str = "task.final_summary";
+
+const DEFAULT_RETRY_MAX_ATTEMPTS: u32 = 3;
 
 fn default_schema_version() -> String {
     CONTROL_PLANE_SCHEMA_VERSION.to_string()
@@ -387,6 +391,148 @@ impl ControlAttemptState {
     }
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityReadiness {
+    Effective,
+    Degraded,
+    Unavailable,
+    Disabled,
+    Denied,
+    Unchecked,
+}
+
+impl CapabilityReadiness {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Effective => "effective",
+            Self::Degraded => "degraded",
+            Self::Unavailable => "unavailable",
+            Self::Disabled => "disabled",
+            Self::Denied => "denied",
+            Self::Unchecked => "unchecked",
+        }
+    }
+
+    pub fn is_blocking(self) -> bool {
+        matches!(self, Self::Unavailable | Self::Disabled | Self::Denied)
+    }
+}
+
+impl From<crate::skills::host_ingestion::Readiness> for CapabilityReadiness {
+    fn from(value: crate::skills::host_ingestion::Readiness) -> Self {
+        match value {
+            crate::skills::host_ingestion::Readiness::Effective => Self::Effective,
+            crate::skills::host_ingestion::Readiness::Degraded => Self::Degraded,
+            crate::skills::host_ingestion::Readiness::Unavailable => Self::Unavailable,
+            crate::skills::host_ingestion::Readiness::Disabled => Self::Disabled,
+            crate::skills::host_ingestion::Readiness::Denied => Self::Denied,
+            crate::skills::host_ingestion::Readiness::Unchecked => Self::Unchecked,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CapabilityReadinessSnapshot {
+    pub capability_id: String,
+    pub readiness: CapabilityReadiness,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_hint: Option<String>,
+    pub checked_at_utc: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlTerminalCategory {
+    Succeeded,
+    FailedNonRetryable,
+    FailedRetryExhausted,
+    CancelledByUser,
+    SuspendedByUser,
+    WaitingForDependency,
+    EscalatedForHuman,
+}
+
+impl ControlTerminalCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::FailedNonRetryable => "failed_non_retryable",
+            Self::FailedRetryExhausted => "failed_retry_exhausted",
+            Self::CancelledByUser => "cancelled_by_user",
+            Self::SuspendedByUser => "suspended_by_user",
+            Self::WaitingForDependency => "waiting_for_dependency",
+            Self::EscalatedForHuman => "escalated_for_human",
+        }
+    }
+
+    pub fn from_str(value: &str) -> Option<Self> {
+        match value {
+            "succeeded" => Some(Self::Succeeded),
+            "failed_non_retryable" => Some(Self::FailedNonRetryable),
+            "failed_retry_exhausted" => Some(Self::FailedRetryExhausted),
+            "cancelled_by_user" => Some(Self::CancelledByUser),
+            "suspended_by_user" => Some(Self::SuspendedByUser),
+            "waiting_for_dependency" => Some(Self::WaitingForDependency),
+            "escalated_for_human" => Some(Self::EscalatedForHuman),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_attempts: u32,
+    #[serde(default)]
+    pub retryable_error_categories: Vec<String>,
+    #[serde(default)]
+    pub backoff_hint: Option<String>,
+    #[serde(default)]
+    pub fallback_owner: Option<String>,
+    #[serde(default)]
+    pub fallback_capability: Option<String>,
+    #[serde(default)]
+    pub human_intervention_after_attempts: Option<u32>,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
+            retryable_error_categories: vec![
+                "transient".to_string(),
+                "network".to_string(),
+                "timeout".to_string(),
+                "agent_job_failed".to_string(),
+            ],
+            backoff_hint: Some("linear".to_string()),
+            fallback_owner: None,
+            fallback_capability: None,
+            human_intervention_after_attempts: Some(DEFAULT_RETRY_MAX_ATTEMPTS),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ControlFinalSummary {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: String,
+    pub root_task_id: String,
+    pub root_goal: String,
+    pub final_state: String,
+    pub terminal_reason: Option<String>,
+    pub completed_subtasks: Vec<String>,
+    pub failed_subtasks: Vec<String>,
+    pub skipped_subtasks: Vec<String>,
+    pub retries_performed: u32,
+    pub readiness_problems: Vec<CapabilityReadinessSnapshot>,
+    pub evidence_refs: Value,
+    pub evidence_sufficient: bool,
+    pub remaining_manual_action: Option<String>,
+    pub generated_at_utc: DateTime<Utc>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ControlTreeTaskRecord {
     pub task_id: String,
@@ -415,6 +561,16 @@ pub struct ControlTreeTaskRecord {
     pub retry_count: i32,
     pub current_assignment_id: Option<String>,
     pub is_required: bool,
+    pub source_trace_id: Option<String>,
+    pub normalized_goal: String,
+    pub accepted_mode: Option<String>,
+    pub required_capabilities: Vec<String>,
+    pub latest_attempt_id: Option<String>,
+    pub terminal_category: Option<ControlTerminalCategory>,
+    pub terminal_reason: Option<String>,
+    pub retry_policy: RetryPolicy,
+    pub final_evidence_json: Value,
+    pub final_summary_json: Value,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -428,6 +584,9 @@ pub struct ControlTaskAssignmentRecord {
     pub released_at_utc: Option<DateTime<Utc>>,
     pub created_at_utc: DateTime<Utc>,
     pub updated_at_utc: DateTime<Utc>,
+    pub required_capabilities: Vec<String>,
+    pub readiness_snapshot_json: Value,
+    pub retry_policy: RetryPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -446,6 +605,8 @@ pub struct ControlTaskAttemptRecord {
     pub evidence_json: Value,
     pub created_at_utc: DateTime<Utc>,
     pub updated_at_utc: DateTime<Utc>,
+    pub terminal_category: Option<ControlTerminalCategory>,
+    pub recovery_action: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -473,6 +634,8 @@ pub struct ControlTaskTreeSnapshot {
     pub assignments: Vec<ControlTaskAssignmentRecord>,
     pub attempts: Vec<ControlTaskAttemptRecord>,
     pub events: Vec<ControlTaskTreeEventRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_summary: Option<ControlFinalSummary>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -486,12 +649,22 @@ pub struct CreateChildTaskRequest {
     pub requested_mode: Option<String>,
     #[serde(default = "default_true")]
     pub is_required: bool,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    #[serde(default)]
+    pub retry_policy: Option<RetryPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClaimTaskRequest {
     pub assignee_type: String,
     pub assignee_id: String,
+    #[serde(default)]
+    pub required_capabilities: Vec<String>,
+    #[serde(default)]
+    pub readiness_snapshots: Vec<CapabilityReadinessSnapshot>,
+    #[serde(default)]
+    pub retry_policy: Option<RetryPolicy>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,6 +702,8 @@ pub struct FailAttemptRequest {
     pub failure_detail: String,
     #[serde(default = "default_true")]
     pub retryable: bool,
+    #[serde(default)]
+    pub error_category: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -687,15 +862,19 @@ impl ControlPlaneManager {
         ensure_task_not_terminal(&parent)?;
 
         let now = truncate_to_millis(Utc::now());
+        let goal = request.goal;
+        let requested_mode = request.requested_mode;
+        let normalized_goal = goal.trim().to_string();
+        let accepted_mode = requested_mode.clone().or(parent.accepted_mode.clone());
         let task = ControlTreeTaskRecord {
             task_id: Uuid::new_v4().to_string(),
             root_task_id: parent.root_task_id.clone(),
             parent_task_id: Some(parent.task_id.clone()),
-            title: build_tree_title(request.title.as_deref(), &request.goal),
-            goal: request.goal,
+            title: build_tree_title(request.title.as_deref(), &goal),
+            goal,
             status: ControlTaskState::Queued,
             priority: request.priority.or(parent.priority.clone()),
-            requested_mode: request.requested_mode.or(parent.requested_mode.clone()),
+            requested_mode: requested_mode.or(parent.requested_mode.clone()),
             source_system: parent.source_system.clone(),
             channel_id: parent.channel_id.clone(),
             external_thread_id: parent.external_thread_id.clone(),
@@ -714,6 +893,16 @@ impl ControlPlaneManager {
             retry_count: 0,
             current_assignment_id: None,
             is_required: request.is_required,
+            source_trace_id: None,
+            normalized_goal,
+            accepted_mode,
+            required_capabilities: request.required_capabilities,
+            latest_attempt_id: None,
+            terminal_category: None,
+            terminal_reason: None,
+            retry_policy: request.retry_policy.unwrap_or_default(),
+            final_evidence_json: empty_array(),
+            final_summary_json: empty_object(),
         };
         let event = build_tree_event(
             &task,
@@ -725,6 +914,7 @@ impl ControlPlaneManager {
             serde_json::json!({
                 "parent_task_id": parent.task_id,
                 "is_required": task.is_required,
+                "required_capabilities": task.required_capabilities,
             }),
         );
         store
@@ -778,6 +968,17 @@ impl ControlPlaneManager {
         }
 
         let now = truncate_to_millis(Utc::now());
+        let required_capabilities = if request.required_capabilities.is_empty() {
+            task.required_capabilities.clone()
+        } else {
+            request.required_capabilities
+        };
+        let readiness_snapshots =
+            normalize_readiness_snapshots(&required_capabilities, request.readiness_snapshots, now);
+        let retry_policy = request
+            .retry_policy
+            .unwrap_or_else(|| task.retry_policy.clone());
+
         let assignment = ControlTaskAssignmentRecord {
             assignment_id: Uuid::new_v4().to_string(),
             task_id: task.task_id.clone(),
@@ -788,6 +989,9 @@ impl ControlPlaneManager {
             released_at_utc: None,
             created_at_utc: now,
             updated_at_utc: now,
+            required_capabilities: required_capabilities.clone(),
+            readiness_snapshot_json: serde_json::json!(readiness_snapshots),
+            retry_policy: retry_policy.clone(),
         };
         let event = build_tree_event(
             &task,
@@ -799,6 +1003,9 @@ impl ControlPlaneManager {
             serde_json::json!({
                 "assignee_type": assignment.assignee_type,
                 "assignee_id": assignment.assignee_id,
+                "required_capabilities": assignment.required_capabilities,
+                "readiness_snapshots": assignment.readiness_snapshot_json,
+                "retry_policy": assignment.retry_policy,
             }),
         );
         store
@@ -814,7 +1021,39 @@ impl ControlPlaneManager {
                 )
             })?;
         task.current_assignment_id = Some(assignment.assignment_id.clone());
+        task.required_capabilities = required_capabilities;
+        task.retry_policy = retry_policy;
         task.updated_at_utc = now;
+        if readiness_has_blocker(&readiness_snapshots) {
+            task.status = ControlTaskState::Waiting;
+            task.terminal_category = Some(ControlTerminalCategory::WaitingForDependency);
+            task.terminal_reason = Some(readiness_blocked_reason(&readiness_snapshots));
+            task.summary = task.terminal_reason.clone();
+            let blocked_event = build_tree_event(
+                &task,
+                Some(&assignment.assignment_id),
+                None,
+                CONTROL_TASK_TREE_EVENT_READINESS_BLOCKED,
+                None,
+                Some(ControlTaskState::Waiting),
+                serde_json::json!({
+                    "readiness_snapshots": readiness_snapshots,
+                    "terminal_reason": task.terminal_reason,
+                }),
+            );
+            store
+                .append_control_task_tree_event(&blocked_event)
+                .await
+                .map_err(|e| {
+                    store_error(
+                        e,
+                        "control_tree_assignment_failed",
+                        "Failed to persist readiness gate event",
+                        None,
+                        Some(task_id),
+                    )
+                })?;
+        }
         store.update_control_tree_task(&task).await.map_err(|e| {
             store_error(
                 e,
@@ -842,6 +1081,16 @@ impl ControlPlaneManager {
                 409,
                 "control_task_suspended",
                 "Suspended task must be resumed before starting a new attempt",
+            )
+            .with_task_id(task_id.to_string()));
+        }
+        if task.status == ControlTaskState::Waiting
+            && task.terminal_category == Some(ControlTerminalCategory::WaitingForDependency)
+        {
+            return Err(ControlPlaneResponseError::new(
+                409,
+                "control_task_waiting_for_dependency",
+                "Task is waiting for capability readiness; retry or re-check readiness before starting an attempt",
             )
             .with_task_id(task_id.to_string()));
         }
@@ -887,12 +1136,17 @@ impl ControlPlaneManager {
             evidence_json: empty_array(),
             created_at_utc: now,
             updated_at_utc: now,
+            terminal_category: None,
+            recovery_action: None,
         };
         let previous_state = task.status;
         task.status = ControlTaskState::Running;
         task.updated_at_utc = now;
         task.started_at_utc.get_or_insert(now);
         task.suspended_at_utc = None;
+        task.latest_attempt_id = Some(attempt.attempt_id.clone());
+        task.terminal_category = None;
+        task.terminal_reason = None;
         if let Some(assignment_id) = attempt.assignment_id.clone() {
             task.current_assignment_id = Some(assignment_id);
         }
@@ -996,6 +1250,9 @@ impl ControlPlaneManager {
         task.suspended_at_utc = None;
         task.updated_at_utc = now;
         task.current_assignment_id = None;
+        task.terminal_category = Some(ControlTerminalCategory::Succeeded);
+        task.terminal_reason = Some(request.summary.clone());
+        task.final_evidence_json = request.evidence_json.clone();
         let event = build_tree_event(
             &task,
             None,
@@ -1005,6 +1262,8 @@ impl ControlPlaneManager {
             Some(ControlTaskState::Done),
             serde_json::json!({
                 "summary": request.summary,
+                "terminal_category": ControlTerminalCategory::Succeeded.as_str(),
+                "evidence_json": request.evidence_json,
             }),
         );
         store.update_control_tree_task(&task).await.map_err(|e| {
@@ -1041,6 +1300,15 @@ impl ControlPlaneManager {
             attempt.failure_code = Some(request.failure_code.clone());
             attempt.failure_detail = Some(request.failure_detail.clone());
             attempt.retryable = request.retryable;
+            attempt.terminal_category = Some(classify_failed_attempt(
+                &request.failure_code,
+                request.error_category.as_deref(),
+                request.retryable,
+                task.retry_count,
+                &task.retry_policy,
+            ));
+            attempt.recovery_action =
+                recovery_action_for_attempt(attempt.terminal_category, &task.retry_policy);
             attempt.updated_at_utc = now;
             store
                 .update_control_task_attempt(&attempt)
@@ -1063,6 +1331,8 @@ impl ControlPlaneManager {
             request.failure_code, request.failure_detail
         ));
         task.summary = Some(format!("Task failed: {}", request.failure_detail));
+        task.terminal_category = attempt.terminal_category;
+        task.terminal_reason = task.last_error.clone();
         task.completed_at_utc = None;
         task.updated_at_utc = now;
         task.current_assignment_id = None;
@@ -1077,6 +1347,9 @@ impl ControlPlaneManager {
                 "failure_code": request.failure_code,
                 "failure_detail": request.failure_detail,
                 "retryable": request.retryable,
+                "error_category": request.error_category,
+                "terminal_category": task.terminal_category.map(|category| category.as_str()),
+                "recovery_action": attempt.recovery_action,
             }),
         );
         store.update_control_tree_task(&task).await.map_err(|e| {
@@ -1132,6 +1405,8 @@ impl ControlPlaneManager {
         task.retry_count += 1;
         task.last_error = None;
         task.summary = request.summary.or(Some("Retry requested".to_string()));
+        task.terminal_category = None;
+        task.terminal_reason = None;
         task.updated_at_utc = now;
         task.completed_at_utc = None;
         task.cancelled_at_utc = None;
@@ -1146,6 +1421,7 @@ impl ControlPlaneManager {
             Some(ControlTaskState::Queued),
             serde_json::json!({
                 "retry_count": task.retry_count,
+                "retry_policy": task.retry_policy,
             }),
         );
         store.update_control_tree_task(&task).await.map_err(|e| {
@@ -1193,6 +1469,11 @@ impl ControlPlaneManager {
         task.status = ControlTaskState::Suspended;
         task.suspended_at_utc = Some(now);
         task.updated_at_utc = now;
+        task.terminal_category = Some(ControlTerminalCategory::SuspendedByUser);
+        task.terminal_reason = request
+            .reason
+            .clone()
+            .or_else(|| Some("Task suspended by user".to_string()));
         let event = build_tree_event(
             &task,
             task.current_assignment_id.as_deref(),
@@ -1202,6 +1483,7 @@ impl ControlPlaneManager {
             Some(ControlTaskState::Suspended),
             serde_json::json!({
                 "reason": request.reason,
+                "terminal_category": ControlTerminalCategory::SuspendedByUser.as_str(),
             }),
         );
         store.update_control_tree_task(&task).await.map_err(|e| {
@@ -1247,6 +1529,8 @@ impl ControlPlaneManager {
         task.status = ControlTaskState::Queued;
         task.suspended_at_utc = None;
         task.updated_at_utc = now;
+        task.terminal_category = None;
+        task.terminal_reason = None;
         let event = build_tree_event(
             &task,
             task.current_assignment_id.as_deref(),
@@ -1328,6 +1612,8 @@ impl ControlPlaneManager {
                     .clone()
                     .unwrap_or_else(|| "Task cancelled".to_string()),
             );
+            task.terminal_category = Some(ControlTerminalCategory::CancelledByUser);
+            task.terminal_reason = task.summary.clone();
             store.update_control_tree_task(task).await.map_err(|e| {
                 store_error(
                     e,
@@ -1347,6 +1633,7 @@ impl ControlPlaneManager {
                 serde_json::json!({
                     "reason": request.reason,
                     "propagate_to_children": request.propagate_to_children,
+                    "terminal_category": ControlTerminalCategory::CancelledByUser.as_str(),
                 }),
             );
             store
@@ -1446,6 +1733,7 @@ impl ControlPlaneManager {
                     Some(task_id),
                 )
             })?;
+        let final_summary = final_summary_from_task(&tasks, &focus_task.root_task_id);
         Ok(ControlTaskTreeSnapshot {
             schema_version: default_schema_version(),
             root_task_id: focus_task.root_task_id,
@@ -1454,6 +1742,7 @@ impl ControlPlaneManager {
             assignments,
             attempts,
             events,
+            final_summary,
         })
     }
 
@@ -1517,12 +1806,16 @@ impl ControlPlaneManager {
                 if derived_state == ControlTaskState::Done {
                     updated.completed_at_utc = Some(updated.updated_at_utc);
                     updated.last_error = None;
+                    updated.terminal_category = Some(ControlTerminalCategory::Succeeded);
+                    updated.terminal_reason = Some(derived_summary.clone());
                 } else if derived_state == ControlTaskState::Failed {
                     updated.completed_at_utc = None;
                     updated.last_error = child_tasks
                         .iter()
                         .find_map(|child| child.last_error.clone())
                         .or_else(|| Some("A required child task failed".to_string()));
+                    updated.terminal_category = Some(ControlTerminalCategory::FailedNonRetryable);
+                    updated.terminal_reason = updated.last_error.clone();
                 }
                 store
                     .update_control_tree_task(&updated)
@@ -1566,6 +1859,9 @@ impl ControlPlaneManager {
 
         if let Some(root_task) = working_tasks.remove(root_task_id) {
             sync_root_control_task(&*store, &root_task).await?;
+            if root_task.status.is_terminal() && value_is_empty(&root_task.final_summary_json) {
+                persist_final_summary_for_root(root_task_id, &*store).await?;
+            }
         }
         Ok(())
     }
@@ -1584,7 +1880,9 @@ impl ControlPlaneManager {
             || task.last_error.is_some()
             || task.completed_at_utc.is_none()
             || task.cancelled_at_utc.is_some()
-            || task.suspended_at_utc.is_some();
+            || task.suspended_at_utc.is_some()
+            || task.terminal_category != Some(ControlTerminalCategory::Succeeded)
+            || task.final_evidence_json != request.evidence_json;
         if task_needs_repair {
             task.status = ControlTaskState::Done;
             task.summary = Some(request.summary.clone());
@@ -1593,6 +1891,9 @@ impl ControlPlaneManager {
             task.cancelled_at_utc = None;
             task.suspended_at_utc = None;
             task.current_assignment_id = None;
+            task.terminal_category = Some(ControlTerminalCategory::Succeeded);
+            task.terminal_reason = Some(request.summary.clone());
+            task.final_evidence_json = request.evidence_json.clone();
             task.updated_at_utc = now;
             store.update_control_tree_task(&task).await.map_err(|e| {
                 store_error(
@@ -1788,6 +2089,16 @@ fn build_root_tree_task(record: &ControlTaskRecord) -> ControlTreeTaskRecord {
         retry_count: 0,
         current_assignment_id: None,
         is_required: true,
+        source_trace_id: Some(record.intent_id.clone()),
+        normalized_goal: record.requested_goal.trim().to_string(),
+        accepted_mode: record.requested_mode.clone(),
+        required_capabilities: capabilities_from_constraints(&record.requested_constraints),
+        latest_attempt_id: None,
+        terminal_category: None,
+        terminal_reason: None,
+        retry_policy: retry_policy_from_constraints(&record.requested_constraints),
+        final_evidence_json: empty_array(),
+        final_summary_json: empty_object(),
     }
 }
 
@@ -1799,6 +2110,138 @@ fn build_tree_title(provided_title: Option<&str>, goal: &str) -> String {
         }
     }
     truncate_chars(goal.trim(), 96)
+}
+
+fn capabilities_from_constraints(constraints: &Value) -> Vec<String> {
+    constraints
+        .get("required_capabilities")
+        .or_else(|| constraints.get("required_skills"))
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(ToOwned::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn retry_policy_from_constraints(constraints: &Value) -> RetryPolicy {
+    constraints
+        .get("retry_policy")
+        .cloned()
+        .and_then(|value| serde_json::from_value::<RetryPolicy>(value).ok())
+        .unwrap_or_default()
+}
+
+fn normalize_readiness_snapshots(
+    required_capabilities: &[String],
+    provided: Vec<CapabilityReadinessSnapshot>,
+    checked_at_utc: DateTime<Utc>,
+) -> Vec<CapabilityReadinessSnapshot> {
+    if required_capabilities.is_empty() {
+        return provided;
+    }
+
+    let mut snapshots = Vec::with_capacity(required_capabilities.len());
+    for capability_id in required_capabilities {
+        let maybe = provided
+            .iter()
+            .find(|snapshot| snapshot.capability_id == *capability_id)
+            .cloned();
+        snapshots.push(maybe.unwrap_or_else(|| CapabilityReadinessSnapshot {
+            capability_id: capability_id.clone(),
+            readiness: CapabilityReadiness::Unchecked,
+            reason: "readiness was not checked by caller".to_string(),
+            fallback_hint: None,
+            checked_at_utc,
+        }));
+    }
+    snapshots
+}
+
+fn readiness_has_blocker(snapshots: &[CapabilityReadinessSnapshot]) -> bool {
+    snapshots
+        .iter()
+        .any(|snapshot| snapshot.readiness.is_blocking())
+}
+
+fn readiness_blocked_reason(snapshots: &[CapabilityReadinessSnapshot]) -> String {
+    let blocked: Vec<_> = snapshots
+        .iter()
+        .filter(|snapshot| snapshot.readiness.is_blocking())
+        .map(|snapshot| {
+            format!(
+                "{}={} ({})",
+                snapshot.capability_id,
+                snapshot.readiness.as_str(),
+                snapshot.reason
+            )
+        })
+        .collect();
+    if blocked.is_empty() {
+        "Capability readiness did not block execution".to_string()
+    } else {
+        format!(
+            "Capability readiness blocked assignment: {}",
+            blocked.join("; ")
+        )
+    }
+}
+
+fn classify_failed_attempt(
+    failure_code: &str,
+    error_category: Option<&str>,
+    retryable: bool,
+    retry_count: i32,
+    policy: &RetryPolicy,
+) -> ControlTerminalCategory {
+    if !retryable {
+        return ControlTerminalCategory::FailedNonRetryable;
+    }
+    let category = error_category.unwrap_or(failure_code);
+    let allowed = policy.retryable_error_categories.is_empty()
+        || policy
+            .retryable_error_categories
+            .iter()
+            .any(|item| item == category || failure_code.contains(item));
+    if !allowed {
+        return ControlTerminalCategory::FailedNonRetryable;
+    }
+    let attempts_used = u32::try_from(retry_count.max(0))
+        .unwrap_or(0)
+        .saturating_add(1);
+    if attempts_used >= policy.max_attempts.max(1) {
+        ControlTerminalCategory::FailedRetryExhausted
+    } else {
+        ControlTerminalCategory::WaitingForDependency
+    }
+}
+
+fn recovery_action_for_attempt(
+    category: Option<ControlTerminalCategory>,
+    policy: &RetryPolicy,
+) -> Option<String> {
+    match category {
+        Some(ControlTerminalCategory::WaitingForDependency) => Some(
+            policy
+                .backoff_hint
+                .clone()
+                .map(|hint| format!("retry_after_backoff:{hint}"))
+                .unwrap_or_else(|| "retry_allowed".to_string()),
+        ),
+        Some(ControlTerminalCategory::FailedRetryExhausted) => policy
+            .fallback_owner
+            .clone()
+            .or_else(|| policy.fallback_capability.clone())
+            .map(|fallback| format!("fallback:{fallback}"))
+            .or_else(|| Some("escalate_for_human".to_string())),
+        Some(ControlTerminalCategory::FailedNonRetryable) => Some("do_not_retry".to_string()),
+        _ => None,
+    }
 }
 
 fn build_tree_event(
@@ -2245,6 +2688,262 @@ fn collect_cancel_targets(
     targets
 }
 
+fn build_final_summary(
+    root_task_id: &str,
+    tasks: &[ControlTreeTaskRecord],
+    assignments: &[ControlTaskAssignmentRecord],
+    attempts: &[ControlTaskAttemptRecord],
+    events: &[ControlTaskTreeEventRecord],
+    generated_at_utc: DateTime<Utc>,
+) -> Option<ControlFinalSummary> {
+    let root = tasks.iter().find(|task| task.task_id == root_task_id)?;
+    if !root.status.is_terminal() {
+        return None;
+    }
+
+    let completed_subtasks = tasks
+        .iter()
+        .filter(|task| task.parent_task_id.is_some() && task.status == ControlTaskState::Done)
+        .map(|task| task.task_id.clone())
+        .collect::<Vec<_>>();
+    let failed_subtasks = tasks
+        .iter()
+        .filter(|task| task.parent_task_id.is_some() && task.status == ControlTaskState::Failed)
+        .map(|task| task.task_id.clone())
+        .collect::<Vec<_>>();
+    let skipped_subtasks = tasks
+        .iter()
+        .filter(|task| {
+            task.parent_task_id.is_some()
+                && matches!(
+                    task.status,
+                    ControlTaskState::Cancelled | ControlTaskState::Suspended
+                )
+        })
+        .map(|task| task.task_id.clone())
+        .collect::<Vec<_>>();
+    let readiness_problems = readiness_problems_from_assignments(assignments);
+    let evidence_refs = evidence_from_attempts(attempts);
+    let evidence_sufficient = root.status != ControlTaskState::Done
+        || !attempts
+            .iter()
+            .filter(|attempt| attempt.status == ControlAttemptState::Succeeded)
+            .all(|attempt| value_is_empty(&attempt.evidence_json));
+    let remaining_manual_action = match root.terminal_category {
+        Some(ControlTerminalCategory::EscalatedForHuman) => {
+            Some("human_review_required".to_string())
+        }
+        Some(ControlTerminalCategory::FailedRetryExhausted) => {
+            Some("retry_exhausted_review_or_fallback".to_string())
+        }
+        Some(ControlTerminalCategory::FailedNonRetryable) => {
+            Some("non_retryable_failure_review".to_string())
+        }
+        Some(ControlTerminalCategory::WaitingForDependency) => {
+            Some("dependency_or_capability_required".to_string())
+        }
+        Some(ControlTerminalCategory::SuspendedByUser) => Some("resume_or_cancel".to_string()),
+        _ => None,
+    };
+
+    Some(ControlFinalSummary {
+        schema_version: default_schema_version(),
+        root_task_id: root.root_task_id.clone(),
+        root_goal: root.normalized_goal.clone(),
+        final_state: root.status.as_str().to_string(),
+        terminal_reason: root.terminal_reason.clone().or(root.summary.clone()),
+        completed_subtasks,
+        failed_subtasks,
+        skipped_subtasks,
+        retries_performed: events
+            .iter()
+            .filter(|event| event.event_type == CONTROL_TASK_TREE_EVENT_RETRIED)
+            .count() as u32,
+        readiness_problems,
+        evidence_refs,
+        evidence_sufficient,
+        remaining_manual_action,
+        generated_at_utc,
+    })
+}
+
+fn final_summary_from_task(
+    tasks: &[ControlTreeTaskRecord],
+    root_task_id: &str,
+) -> Option<ControlFinalSummary> {
+    let root = tasks.iter().find(|task| task.task_id == root_task_id)?;
+    if value_is_empty(&root.final_summary_json) {
+        return None;
+    }
+    serde_json::from_value(root.final_summary_json.clone()).ok()
+}
+
+async fn persist_final_summary_for_root(
+    root_task_id: &str,
+    store: &dyn Database,
+) -> Result<(), ControlPlaneResponseError> {
+    let tasks = store
+        .list_control_tree_tasks(root_task_id)
+        .await
+        .map_err(|e| {
+            store_error(
+                e,
+                "control_final_summary_failed",
+                "Failed to load tasks for final summary",
+                None,
+                Some(root_task_id),
+            )
+        })?;
+    let mut assignments = Vec::new();
+    let mut attempts = Vec::new();
+    for task in &tasks {
+        let mut task_assignments = store
+            .list_control_task_assignments(&task.task_id)
+            .await
+            .map_err(|e| {
+                store_error(
+                    e,
+                    "control_final_summary_failed",
+                    "Failed to load assignments for final summary",
+                    None,
+                    Some(root_task_id),
+                )
+            })?;
+        let mut task_attempts = store
+            .list_control_task_attempts(&task.task_id)
+            .await
+            .map_err(|e| {
+                store_error(
+                    e,
+                    "control_final_summary_failed",
+                    "Failed to load attempts for final summary",
+                    None,
+                    Some(root_task_id),
+                )
+            })?;
+        assignments.append(&mut task_assignments);
+        attempts.append(&mut task_attempts);
+    }
+    let events = store
+        .list_control_task_tree_events(root_task_id)
+        .await
+        .map_err(|e| {
+            store_error(
+                e,
+                "control_final_summary_failed",
+                "Failed to load events for final summary",
+                None,
+                Some(root_task_id),
+            )
+        })?;
+    let generated_at_utc = truncate_to_millis(Utc::now());
+    let Some(summary) = build_final_summary(
+        root_task_id,
+        &tasks,
+        &assignments,
+        &attempts,
+        &events,
+        generated_at_utc,
+    ) else {
+        return Ok(());
+    };
+    let summary_json = serde_json::to_value(&summary).map_err(|e| {
+        ControlPlaneResponseError::new(
+            500,
+            "control_final_summary_serialize_failed",
+            format!("Failed to serialize final summary: {e}"),
+        )
+        .with_task_id(root_task_id.to_string())
+    })?;
+    let Some(mut root) = tasks
+        .iter()
+        .find(|task| task.task_id == root_task_id)
+        .cloned()
+    else {
+        return Ok(());
+    };
+    root.final_summary_json = summary_json.clone();
+    root.final_evidence_json = summary.evidence_refs.clone();
+    root.updated_at_utc = generated_at_utc;
+    store.update_control_tree_task(&root).await.map_err(|e| {
+        store_error(
+            e,
+            "control_final_summary_failed",
+            "Failed to persist final summary",
+            None,
+            Some(&root.task_id),
+        )
+    })?;
+
+    let has_summary_event = events.iter().any(|event| {
+        event.task_id == root.task_id && event.event_type == CONTROL_TASK_TREE_EVENT_FINAL_SUMMARY
+    });
+    if !has_summary_event {
+        let event = build_tree_event(
+            &root,
+            None,
+            root.latest_attempt_id.as_deref(),
+            CONTROL_TASK_TREE_EVENT_FINAL_SUMMARY,
+            None,
+            Some(root.status),
+            summary_json,
+        );
+        store
+            .append_control_task_tree_event(&event)
+            .await
+            .map_err(|e| {
+                store_error(
+                    e,
+                    "control_final_summary_failed",
+                    "Failed to persist final summary event",
+                    None,
+                    Some(&root.task_id),
+                )
+            })?;
+    }
+    Ok(())
+}
+
+fn readiness_problems_from_assignments(
+    assignments: &[ControlTaskAssignmentRecord],
+) -> Vec<CapabilityReadinessSnapshot> {
+    assignments
+        .iter()
+        .flat_map(|assignment| {
+            serde_json::from_value::<Vec<CapabilityReadinessSnapshot>>(
+                assignment.readiness_snapshot_json.clone(),
+            )
+            .unwrap_or_default()
+        })
+        .filter(|snapshot| snapshot.readiness != CapabilityReadiness::Effective)
+        .collect()
+}
+
+fn evidence_from_attempts(attempts: &[ControlTaskAttemptRecord]) -> Value {
+    let evidence = attempts
+        .iter()
+        .filter(|attempt| !value_is_empty(&attempt.evidence_json))
+        .map(|attempt| {
+            serde_json::json!({
+                "attempt_id": attempt.attempt_id,
+                "task_id": attempt.task_id,
+                "evidence": attempt.evidence_json,
+            })
+        })
+        .collect::<Vec<_>>();
+    Value::Array(evidence)
+}
+
+fn value_is_empty(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        Value::String(text) => text.trim().is_empty(),
+        _ => false,
+    }
+}
+
 fn queue_state_for_task(state: ControlTaskState) -> &'static str {
     match state {
         ControlTaskState::Queued => "queued",
@@ -2287,7 +2986,7 @@ fn execution_result_for_root(task: &ControlTreeTaskRecord) -> Option<ExecutionRe
             .clone()
             .unwrap_or_else(|| format!("Root task is {}", task.status.as_str())),
         artifact_refs: empty_array(),
-        evidence_refs: empty_array(),
+        evidence_refs: task.final_evidence_json.clone(),
         suggested_next_actions: vec!["return_to_chimera_core".to_string()],
         completed_at_utc: task.completed_at_utc.or(task.cancelled_at_utc),
         producer_type: CONTROL_PLANE_PRODUCER_TYPE.to_string(),
@@ -2510,6 +3209,8 @@ mod tests {
                     priority: None,
                     requested_mode: Some("worker".to_string()),
                     is_required: true,
+                    required_capabilities: Vec::new(),
+                    retry_policy: None,
                 },
                 Some(db.clone()),
             )
@@ -2524,6 +3225,8 @@ mod tests {
                     priority: None,
                     requested_mode: Some("worker".to_string()),
                     is_required: true,
+                    required_capabilities: Vec::new(),
+                    retry_policy: None,
                 },
                 Some(db.clone()),
             )
@@ -2600,6 +3303,8 @@ mod tests {
                     priority: None,
                     requested_mode: Some("worker".to_string()),
                     is_required: true,
+                    required_capabilities: Vec::new(),
+                    retry_policy: None,
                 },
                 Some(db.clone()),
             )
@@ -2611,6 +3316,9 @@ mod tests {
                 ClaimTaskRequest {
                     assignee_type: "worker".to_string(),
                     assignee_id: "w1".to_string(),
+                    required_capabilities: Vec::new(),
+                    readiness_snapshots: Vec::new(),
+                    retry_policy: None,
                 },
                 Some(db.clone()),
             )
@@ -2634,6 +3342,7 @@ mod tests {
                     failure_code: "timeout".to_string(),
                     failure_detail: "worker timed out".to_string(),
                     retryable: true,
+                    error_category: Some("timeout".to_string()),
                 },
                 Some(db.clone()),
             )
@@ -2692,6 +3401,254 @@ mod tests {
             .unwrap();
         assert_eq!(root.status, ControlTaskState::Done);
         assert_eq!(snapshot.attempts.len(), 2);
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn readiness_blocking_assignment_enters_waiting_truth_state() {
+        let (db, _dir) = test_db().await;
+        let manager = ControlPlaneManager;
+        let mut intent = sample_intent("intent-readiness-block-1", "alice");
+        intent.requested_constraints = serde_json::json!({
+            "required_capabilities": ["futu-data"]
+        });
+        let receipt = manager
+            .accept_task_intent(intent, "alice", Some(db.clone()))
+            .await
+            .unwrap();
+
+        let checked_at_utc = truncate_to_millis(Utc::now());
+        let assignment = manager
+            .claim_task(
+                &receipt.task_id,
+                ClaimTaskRequest {
+                    assignee_type: "skill".to_string(),
+                    assignee_id: "futu-data".to_string(),
+                    required_capabilities: vec!["futu-data".to_string()],
+                    readiness_snapshots: vec![CapabilityReadinessSnapshot {
+                        capability_id: "futu-data".to_string(),
+                        readiness: CapabilityReadiness::Unavailable,
+                        reason: "futu-opend tcp probe failed".to_string(),
+                        fallback_hint: Some("use stale cache if allowed".to_string()),
+                        checked_at_utc,
+                    }],
+                    retry_policy: None,
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let task = db
+            .get_control_tree_task(&receipt.task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(task.status, ControlTaskState::Waiting);
+        assert_eq!(
+            task.terminal_category,
+            Some(ControlTerminalCategory::WaitingForDependency)
+        );
+        assert_eq!(assignment.required_capabilities, vec!["futu-data"]);
+        assert_eq!(
+            serde_json::from_value::<Vec<CapabilityReadinessSnapshot>>(
+                assignment.readiness_snapshot_json
+            )
+            .unwrap()[0]
+                .readiness,
+            CapabilityReadiness::Unavailable
+        );
+        let err = manager
+            .start_attempt(
+                &receipt.task_id,
+                StartAttemptRequest {
+                    assignment_id: Some(assignment.assignment_id.clone()),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.http_status(), 409);
+        assert_eq!(
+            err.to_envelope().error.code,
+            "control_task_waiting_for_dependency"
+        );
+
+        let snapshot = manager
+            .get_task_tree(&receipt.task_id, Some(db))
+            .await
+            .unwrap();
+        assert!(snapshot.events.iter().any(|event| {
+            event.event_type == CONTROL_TASK_TREE_EVENT_READINESS_BLOCKED
+                && event.task_id == receipt.task_id
+        }));
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn retry_policy_classifies_retry_exhaustion() {
+        let (db, _dir) = test_db().await;
+        let manager = ControlPlaneManager;
+        let mut intent = sample_intent("intent-retry-exhausted-1", "alice");
+        intent.requested_constraints = serde_json::json!({
+            "retry_policy": {
+                "max_attempts": 1,
+                "retryable_error_categories": ["timeout"],
+                "backoff_hint": "none",
+                "human_intervention_after_attempts": 1
+            }
+        });
+        let receipt = manager
+            .accept_task_intent(intent, "alice", Some(db.clone()))
+            .await
+            .unwrap();
+        let assignment = manager
+            .claim_task(
+                &receipt.task_id,
+                ClaimTaskRequest {
+                    assignee_type: "worker".to_string(),
+                    assignee_id: "w1".to_string(),
+                    required_capabilities: Vec::new(),
+                    readiness_snapshots: Vec::new(),
+                    retry_policy: None,
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        let attempt = manager
+            .start_attempt(
+                &receipt.task_id,
+                StartAttemptRequest {
+                    assignment_id: Some(assignment.assignment_id),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        manager
+            .fail_attempt(
+                &receipt.task_id,
+                FailAttemptRequest {
+                    attempt_id: attempt.attempt_id.clone(),
+                    failure_code: "timeout".to_string(),
+                    failure_detail: "still timed out".to_string(),
+                    retryable: true,
+                    error_category: Some("timeout".to_string()),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let attempts = db
+            .list_control_task_attempts(&receipt.task_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            attempts[0].terminal_category,
+            Some(ControlTerminalCategory::FailedRetryExhausted)
+        );
+        assert_eq!(
+            attempts[0].recovery_action.as_deref(),
+            Some("escalate_for_human")
+        );
+    }
+
+    #[cfg(feature = "libsql")]
+    #[tokio::test]
+    async fn final_summary_is_derived_from_attempt_evidence() {
+        let (db, _dir) = test_db().await;
+        let manager = ControlPlaneManager;
+        let receipt = manager
+            .accept_task_intent(
+                sample_intent("intent-final-summary-1", "alice"),
+                "alice",
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        let assignment = manager
+            .claim_task(
+                &receipt.task_id,
+                ClaimTaskRequest {
+                    assignee_type: "worker".to_string(),
+                    assignee_id: "w1".to_string(),
+                    required_capabilities: Vec::new(),
+                    readiness_snapshots: Vec::new(),
+                    retry_policy: None,
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        let attempt = manager
+            .start_attempt(
+                &receipt.task_id,
+                StartAttemptRequest {
+                    assignment_id: Some(assignment.assignment_id),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+        manager
+            .complete_task(
+                &receipt.task_id,
+                CompleteTaskRequest {
+                    summary: "root done with evidence".to_string(),
+                    attempt_id: Some(attempt.attempt_id),
+                    artifacts_json: empty_array(),
+                    evidence_json: serde_json::json!([{"kind": "log", "id": "evt-1"}]),
+                },
+                Some(db.clone()),
+            )
+            .await
+            .unwrap();
+
+        let snapshot = manager
+            .get_task_tree(&receipt.task_id, Some(db.clone()))
+            .await
+            .unwrap();
+        let summary = snapshot.final_summary.unwrap();
+        assert_eq!(summary.final_state, "done");
+        assert!(summary.evidence_sufficient);
+        assert_eq!(summary.evidence_refs.as_array().unwrap().len(), 1);
+
+        let root = db
+            .get_control_tree_task(&receipt.task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!value_is_empty(&root.final_summary_json));
+        let summary_json_after_first_query = root.final_summary_json.clone();
+        let updated_at_after_first_query = root.updated_at_utc;
+        let second_snapshot = manager
+            .get_task_tree(&receipt.task_id, Some(db.clone()))
+            .await
+            .unwrap();
+        assert!(second_snapshot.final_summary.is_some());
+        let root_after_second_query = db
+            .get_control_tree_task(&receipt.task_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            root_after_second_query.final_summary_json,
+            summary_json_after_first_query
+        );
+        assert_eq!(
+            root_after_second_query.updated_at_utc,
+            updated_at_after_first_query
+        );
+        let events = db
+            .list_control_task_tree_events(&receipt.task_id)
+            .await
+            .unwrap();
+        assert!(events.iter().any(|event| {
+            event.event_type == CONTROL_TASK_TREE_EVENT_FINAL_SUMMARY
+                && event.task_id == receipt.task_id
+        }));
     }
 
     #[cfg(feature = "libsql")]
@@ -2795,6 +3752,9 @@ mod tests {
                 ClaimTaskRequest {
                     assignee_type: "worker".to_string(),
                     assignee_id: "w-root".to_string(),
+                    required_capabilities: Vec::new(),
+                    readiness_snapshots: Vec::new(),
+                    retry_policy: None,
                 },
                 Some(db.clone()),
             )
@@ -2818,6 +3778,7 @@ mod tests {
                     failure_code: "timeout".to_string(),
                     failure_detail: "root timed out".to_string(),
                     retryable: true,
+                    error_category: Some("timeout".to_string()),
                 },
                 Some(db.clone()),
             )
@@ -2840,6 +3801,9 @@ mod tests {
                 ClaimTaskRequest {
                     assignee_type: "worker".to_string(),
                     assignee_id: "w-root".to_string(),
+                    required_capabilities: Vec::new(),
+                    readiness_snapshots: Vec::new(),
+                    retry_policy: None,
                 },
                 Some(db.clone()),
             )
@@ -2906,6 +3870,8 @@ mod tests {
                     priority: None,
                     requested_mode: Some("worker".to_string()),
                     is_required: true,
+                    required_capabilities: Vec::new(),
+                    retry_policy: None,
                 },
                 Some(db.clone()),
             )
