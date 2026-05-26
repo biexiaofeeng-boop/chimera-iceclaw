@@ -13,6 +13,12 @@ use tokio::net::TcpStream;
 use tokio::process::Command;
 use tokio::time::timeout;
 
+use crate::skills::registry::{check_gating, compute_hash};
+use crate::skills::{
+    ActivationCriteria, GatingRequirements, LoadedSkill, OpenClawMeta, SkillManifest,
+    SkillMetadata, SkillSource, SkillTrust, validate_skill_name,
+};
+
 pub const DEFAULT_SHARED_ARMORY_DIR: &str = "/Users/sourcefire/1data/Chimera-Projs/chimera-skills";
 pub const DEV_SHARED_ARMORY_DIR: &str = "/Users/sourcefire/X-lab/chimera-skills";
 
@@ -37,6 +43,86 @@ impl SharedSkillsHost {
 
     pub fn armory_dir(&self) -> &Path {
         &self.armory_dir
+    }
+
+    /// Build a lightweight shared-armory summary without probing services.
+    pub fn summarize(&self) -> SharedArmorySummary {
+        let index_path = self.armory_dir.join("registry").join("skills.index.json");
+        let mut summary = SharedArmorySummary {
+            active_armory_path: self.armory_dir.display().to_string(),
+            index_path: index_path.display().to_string(),
+            ..SharedArmorySummary::default()
+        };
+
+        if !index_path.is_file() {
+            summary.error = Some(format!("index not found: {}", index_path.display()));
+            return summary;
+        }
+
+        summary.index_found = true;
+
+        match self.load_contracts() {
+            Ok(contracts) => {
+                summary.contract_count = contracts.len();
+                summary.active_contract_count = contracts
+                    .iter()
+                    .filter(|contract| contract.status == "active")
+                    .count();
+                summary.disabled_contract_count = contracts
+                    .iter()
+                    .filter(|contract| contract.status != "active")
+                    .count();
+                summary.manifest_resolved_count = contracts
+                    .iter()
+                    .filter(|contract| contract.manifest_path_resolved)
+                    .count();
+            }
+            Err(err) => summary.error = Some(err.to_string()),
+        }
+
+        summary
+    }
+
+    /// Build runtime skills from active shared-armory contracts.
+    ///
+    /// These synthetic skills participate in normal deterministic skill
+    /// selection while preserving local/workspace skills precedence.
+    pub async fn build_runtime_skills(&self) -> anyhow::Result<Vec<LoadedSkill>> {
+        let contracts = self.load_contracts()?;
+        let mut runtime_skills = Vec::new();
+
+        for contract in contracts {
+            if contract.status != "active" {
+                continue;
+            }
+
+            if !validate_skill_name(&contract.id) {
+                tracing::warn!(
+                    "Skipping shared-armory skill with invalid id '{}'",
+                    contract.id
+                );
+                continue;
+            }
+
+            let requirements = GatingRequirements {
+                bins: contract.requirements.bins.clone(),
+                env: contract.requirements.env.clone(),
+                config: vec![],
+            };
+            let gating = check_gating(&requirements).await;
+            if !gating.passed {
+                tracing::debug!(
+                    "Skipping shared-armory skill '{}' due to gating: {}",
+                    contract.id,
+                    gating.failures.join("; ")
+                );
+                continue;
+            }
+
+            runtime_skills.push(contract.into_loaded_skill(&self.armory_dir));
+        }
+
+        Ok(runtime_skills)
     }
 
     pub async fn inspect_all(&self) -> anyhow::Result<Vec<SkillReadinessRecord>> {
@@ -411,6 +497,18 @@ pub struct SkillReadinessRecord {
     pub fallback_hint: String,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SharedArmorySummary {
+    pub active_armory_path: String,
+    pub index_path: String,
+    pub index_found: bool,
+    pub contract_count: usize,
+    pub active_contract_count: usize,
+    pub disabled_contract_count: usize,
+    pub manifest_resolved_count: usize,
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceReadinessRecord {
     pub id: String,
@@ -448,6 +546,9 @@ struct SkillContract {
     evidence_required: bool,
     execution_mode: String,
     fallback_hint: String,
+    manifest_path_resolved: bool,
+    tags: Vec<String>,
+    notes: Vec<String>,
 }
 
 impl SkillContract {
@@ -481,6 +582,11 @@ impl SkillContract {
             .metadata
             .as_ref()
             .and_then(|metadata| metadata.category.clone());
+        let manifest_tags = manifest
+            .metadata
+            .as_ref()
+            .map(|metadata| metadata.tags.clone())
+            .unwrap_or_default();
         let manifest_risk_level = manifest.risk.as_ref().and_then(|risk| risk.level.clone());
         let manifest_evidence_required = manifest
             .contracts
@@ -518,8 +624,117 @@ impl SkillContract {
                 .unwrap_or(false),
             execution_mode: first_non_empty([entry.execution_mode, manifest_execution_mode]),
             fallback_hint: first_non_empty([entry.fallback_hint, manifest_fallback_hint]),
+            manifest_path_resolved: manifest_path.is_some(),
+            tags: manifest_tags,
+            notes: manifest.notes,
             id,
         }
+    }
+
+    fn into_loaded_skill(self, armory_root: &Path) -> LoadedSkill {
+        let prompt_content = self.runtime_prompt();
+        let content_hash = compute_hash(&prompt_content);
+        let activation = self.runtime_activation();
+        let compiled_patterns = LoadedSkill::compile_patterns(&activation.patterns);
+        let lowercased_keywords = lowercased(&activation.keywords);
+        let lowercased_exclude_keywords = lowercased(&activation.exclude_keywords);
+        let lowercased_tags = lowercased(&activation.tags);
+
+        let manifest = SkillManifest {
+            name: self.id.clone(),
+            version: "0.0.0".to_string(),
+            description: if self.display_name.is_empty() {
+                format!("Shared armory contract skill ({})", self.id)
+            } else {
+                format!("Shared armory contract skill for {}", self.display_name)
+            },
+            activation,
+            metadata: Some(SkillMetadata {
+                openclaw: Some(OpenClawMeta {
+                    requires: GatingRequirements {
+                        bins: self.requirements.bins.clone(),
+                        env: self.requirements.env.clone(),
+                        config: vec![],
+                    },
+                }),
+            }),
+        };
+
+        LoadedSkill {
+            manifest,
+            prompt_content,
+            trust: SkillTrust::Installed,
+            source: SkillSource::Bundled(armory_root.join("packs").join(&self.id)),
+            content_hash,
+            compiled_patterns,
+            lowercased_keywords,
+            lowercased_exclude_keywords,
+            lowercased_tags,
+        }
+    }
+
+    fn runtime_prompt(&self) -> String {
+        let mut lines = vec![
+            format!("Shared skill contract: {}", self.id),
+            format!("Display: {}", self.display_name),
+            format!("Category: {}", self.category),
+            format!("Risk level: {}", self.risk_level),
+            format!("Execution mode: {}", self.execution_mode),
+            format!("Evidence required: {}", self.evidence_required),
+        ];
+
+        if !self.entrypoints.is_empty() {
+            lines.push(format!("Entry points: {}", self.entrypoints.join(", ")));
+        }
+        if !self.capabilities.is_empty() {
+            lines.push(format!("Capabilities: {}", self.capabilities.join(", ")));
+        }
+        if !self.requirements.services.is_empty() {
+            lines.push(format!(
+                "Required services: {}",
+                self.requirements.services.join(", ")
+            ));
+        }
+        if !self.fallback_hint.is_empty() {
+            lines.push(format!("Fallback hint: {}", self.fallback_hint));
+        }
+        if !self.notes.is_empty() {
+            lines.push("Operational notes:".to_string());
+            for note in &self.notes {
+                lines.push(format!("- {}", note));
+            }
+        }
+
+        lines.join("\n")
+    }
+
+    fn runtime_activation(&self) -> ActivationCriteria {
+        let mut keywords = vec![
+            self.id.clone(),
+            self.display_name.clone(),
+            self.category.clone(),
+        ];
+        keywords.extend(split_tokens(&self.id));
+        keywords.extend(split_tokens(&self.display_name));
+        keywords.extend(split_tokens(&self.category));
+        keywords.extend(self.entrypoints.iter().flat_map(|item| split_tokens(item)));
+        keywords.extend(self.capabilities.iter().flat_map(|item| split_tokens(item)));
+        keywords.extend(self.tags.iter().flat_map(|item| split_tokens(item)));
+
+        let mut tags = self.tags.clone();
+        if !self.category.is_empty() {
+            tags.push(self.category.clone());
+        }
+
+        let mut activation = ActivationCriteria {
+            keywords: dedup_strings(keywords),
+            exclude_keywords: vec![],
+            patterns: vec![],
+            tags: dedup_strings(tags),
+            max_context_tokens: 1200,
+        };
+        activation.enforce_limits();
+        activation
     }
 }
 
@@ -550,6 +765,35 @@ fn manifest_path_to_id(path: Option<&Path>) -> Option<String> {
     path.and_then(|path| path.parent())
         .and_then(|path| path.file_name())
         .map(|value| value.to_string_lossy().to_string())
+}
+
+fn split_tokens(input: &str) -> Vec<String> {
+    input
+        .split(|ch: char| !ch.is_ascii_alphanumeric())
+        .map(str::trim)
+        .filter(|token| token.len() >= 3)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn dedup_strings(items: Vec<String>) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let mut result = Vec::new();
+    for item in items {
+        let token = item.trim().to_string();
+        if token.is_empty() {
+            continue;
+        }
+        let folded = token.to_ascii_lowercase();
+        if seen.insert(folded) {
+            result.push(token);
+        }
+    }
+    result
+}
+
+fn lowercased(items: &[String]) -> Vec<String> {
+    items.iter().map(|item| item.to_lowercase()).collect()
 }
 
 #[derive(Debug, Deserialize)]
@@ -594,12 +838,16 @@ struct ManifestSkill {
     risk: Option<ManifestRisk>,
     contracts: Option<ManifestContracts>,
     interfaces: Option<ManifestInterfaces>,
+    #[serde(default)]
+    notes: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ManifestMetadata {
     display_name: Option<String>,
     category: Option<String>,
+    #[serde(default)]
+    tags: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -656,6 +904,7 @@ pub struct ServiceFallback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skills::SkillTrust;
     use tempfile::TempDir;
 
     fn write_armory() -> TempDir {
@@ -722,5 +971,38 @@ mod tests {
         let row = host.inspect("web-intel").await.unwrap().unwrap();
         assert_eq!(row.readiness, Readiness::Effective);
         assert_eq!(row.service_endpoints[0].readiness, Readiness::Effective);
+    }
+
+    #[test]
+    fn summarize_reads_index_without_probing_services() {
+        let temp = write_armory();
+        let host = SharedSkillsHost::new(temp.path());
+        let summary = host.summarize();
+        assert!(summary.error.is_none());
+        assert!(summary.index_found);
+        assert_eq!(summary.contract_count, 1);
+        assert_eq!(summary.active_contract_count, 1);
+        assert_eq!(summary.manifest_resolved_count, 1);
+        assert_eq!(
+            summary.active_armory_path,
+            temp.path().display().to_string()
+        );
+    }
+
+    #[tokio::test]
+    async fn build_runtime_skills_from_active_contracts() {
+        let temp = write_armory();
+        let host = SharedSkillsHost::new(temp.path());
+        let skills = host.build_runtime_skills().await.unwrap();
+        assert_eq!(skills.len(), 1);
+        let skill = &skills[0];
+        assert_eq!(skill.manifest.name, "web-intel");
+        assert_eq!(skill.trust, SkillTrust::Installed);
+        assert!(
+            skill
+                .prompt_content
+                .contains("Entry points: web_intel.health_probe"),
+            "shared runtime prompt should include contract entrypoints"
+        );
     }
 }

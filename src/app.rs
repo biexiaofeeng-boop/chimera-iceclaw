@@ -21,6 +21,7 @@ use crate::safety::SafetyLayer;
 use crate::secrets::SecretsStore;
 use crate::skills::SkillRegistry;
 use crate::skills::catalog::SkillCatalog;
+use crate::skills::host_ingestion::{SharedArmorySummary, SharedSkillsHost};
 use crate::tools::ToolRegistry;
 use crate::tools::mcp::{McpProcessManager, McpSessionManager};
 use crate::tools::wasm::SharedCredentialRegistry;
@@ -51,6 +52,7 @@ pub struct AppComponents {
     pub agent_session_manager: Arc<AgentSessionManager>,
     pub skill_registry: Option<Arc<std::sync::RwLock<SkillRegistry>>>,
     pub skill_catalog: Option<Arc<SkillCatalog>>,
+    pub shared_armory: Option<SharedArmorySummary>,
     pub cost_guard: Arc<crate::agent::cost_guard::CostGuard>,
     pub recording_handle: Option<Arc<RecordingLlm>>,
     pub session: Arc<SessionManager>,
@@ -82,6 +84,7 @@ pub struct AppBuilder {
 
     // Backend-specific handles needed by secrets store
     handles: Option<crate::db::DatabaseHandles>,
+    shared_armory: Option<SharedArmorySummary>,
 }
 
 impl AppBuilder {
@@ -107,6 +110,7 @@ impl AppBuilder {
             secrets_store: None,
             llm_override: None,
             handles: None,
+            shared_armory: None,
         }
     }
 
@@ -856,11 +860,42 @@ impl AppBuilder {
 
         // Skills system
         let (skill_registry, skill_catalog) = if self.config.skills.enabled {
+            let host = SharedSkillsHost::new(self.config.skills.shared_armory_dir.clone());
+            let shared_armory = {
+                let summary = host.summarize();
+                if summary.error.is_none() {
+                    tracing::debug!(
+                        "Shared skills armory: {} contracts from {}",
+                        summary.contract_count,
+                        summary.active_armory_path
+                    );
+                } else if let Some(err) = &summary.error {
+                    tracing::debug!("Shared skills armory summary unavailable: {}", err);
+                }
+                Some(summary)
+            };
+            self.shared_armory = shared_armory;
+
             let mut registry = SkillRegistry::new(self.config.skills.local_dir.clone())
                 .with_installed_dir(self.config.skills.installed_dir.clone());
             let loaded = registry.discover_all().await;
             if !loaded.is_empty() {
                 tracing::debug!("Loaded {} skill(s): {}", loaded.len(), loaded.join(", "));
+            }
+            match host.build_runtime_skills().await {
+                Ok(shared_runtime_skills) => {
+                    let merged = registry.merge_external_skills(shared_runtime_skills);
+                    if !merged.is_empty() {
+                        tracing::debug!(
+                            "Merged {} shared-armory runtime skill(s): {}",
+                            merged.len(),
+                            merged.join(", ")
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!("Failed to build shared-armory runtime skills: {}", err);
+                }
             }
             let registry = Arc::new(std::sync::RwLock::new(registry));
             let catalog = crate::skills::catalog::shared_catalog();
@@ -904,6 +939,7 @@ impl AppBuilder {
             agent_session_manager,
             skill_registry,
             skill_catalog,
+            shared_armory: self.shared_armory,
             cost_guard,
             recording_handle,
             session: self.session,

@@ -607,8 +607,8 @@ fn build_rig_request(
 ///
 /// Whether the override takes effect depends on the downstream API server's
 /// handling of duplicate JSON keys (most Python/Go servers use last-key-wins,
-/// but this is not guaranteed by the JSON spec). The `effective_model_name()`
-/// trait method should be consulted to determine the model actually used.
+/// but this is not guaranteed by the JSON spec). When an override is present,
+/// `effective_model_name()` reports the model Iceclaw sent for this request.
 fn inject_model_override(rig_req: &mut RigRequest, model_override: Option<&str>) {
     let Some(model) = model_override else {
         return;
@@ -792,8 +792,10 @@ where
         self.model_name.clone()
     }
 
-    fn effective_model_name(&self, _requested_model: Option<&str>) -> String {
-        self.active_model_name()
+    fn effective_model_name(&self, requested_model: Option<&str>) -> String {
+        requested_model
+            .map(std::borrow::ToOwned::to_owned)
+            .unwrap_or_else(|| self.active_model_name())
     }
 
     fn set_model(&self, _model: &str) -> Result<(), LlmError> {

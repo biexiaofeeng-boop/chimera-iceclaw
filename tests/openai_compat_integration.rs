@@ -14,8 +14,8 @@ use ironclaw::channels::web::sse::SseManager;
 use ironclaw::channels::web::ws::WsConnectionTracker;
 use ironclaw::error::LlmError;
 use ironclaw::llm::{
-    CompletionRequest, CompletionResponse, FinishReason, LlmProvider, ToolCompletionRequest,
-    ToolCompletionResponse,
+    CompletionRequest, CompletionResponse, FailoverProvider, FinishReason, LlmProvider,
+    ToolCompletionRequest, ToolCompletionResponse,
 };
 use ironclaw::runtime_bridge::RuntimeBridgeManager;
 
@@ -172,6 +172,44 @@ impl LlmProvider for FixedModelProvider {
 
     fn effective_model_name(&self, _requested_model: Option<&str>) -> String {
         self.model.to_string()
+    }
+}
+
+struct FailingModelProvider {
+    model: &'static str,
+}
+
+impl FailingModelProvider {
+    fn new(model: &'static str) -> Self {
+        Self { model }
+    }
+}
+
+#[async_trait]
+impl LlmProvider for FailingModelProvider {
+    fn model_name(&self) -> &str {
+        self.model
+    }
+
+    fn cost_per_token(&self) -> (Decimal, Decimal) {
+        (Decimal::ZERO, Decimal::ZERO)
+    }
+
+    async fn complete(&self, _req: CompletionRequest) -> Result<CompletionResponse, LlmError> {
+        Err(LlmError::RequestFailed {
+            provider: self.model.to_string(),
+            reason: "temporary upstream failure".to_string(),
+        })
+    }
+
+    async fn complete_with_tools(
+        &self,
+        _req: ToolCompletionRequest,
+    ) -> Result<ToolCompletionResponse, LlmError> {
+        Err(LlmError::RequestFailed {
+            provider: self.model.to_string(),
+            reason: "temporary upstream failure".to_string(),
+        })
     }
 }
 
@@ -502,6 +540,32 @@ async fn test_chat_completions_uses_effective_model_when_override_ignored() {
     assert_eq!(resp.status(), 200);
     let body: serde_json::Value = resp.json().await.unwrap();
     assert_eq!(body["model"], "configured-model");
+}
+
+#[tokio::test]
+async fn test_chat_completions_reports_fallback_model_when_failover_serves_request() {
+    let primary: Arc<dyn LlmProvider> = Arc::new(FailingModelProvider::new("primary-model"));
+    let fallback: Arc<dyn LlmProvider> = Arc::new(FixedModelProvider::new("fallback-model"));
+    let provider: Arc<dyn LlmProvider> =
+        Arc::new(FailoverProvider::new(vec![primary, fallback]).unwrap());
+    let (addr, _state) = start_test_server_with_provider(provider).await;
+    let url = format!("http://{}/v1/chat/completions", addr);
+
+    let resp = client()
+        .post(&url)
+        .bearer_auth(AUTH_TOKEN)
+        .json(&serde_json::json!({
+            "model": "primary-model",
+            "messages": [{"role": "user", "content": "Hi"}]
+        }))
+        .send()
+        .await
+        .unwrap();
+
+    assert_eq!(resp.status(), 200);
+    let body: serde_json::Value = resp.json().await.unwrap();
+    assert_eq!(body["model"], "fallback-model");
+    assert_eq!(body["choices"][0]["message"]["content"], "fixed response");
 }
 
 #[tokio::test]

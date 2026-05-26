@@ -165,6 +165,8 @@ pub struct ActiveConfigSnapshot {
     pub llm_backend: String,
     pub llm_model: String,
     pub enabled_channels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shared_armory: Option<crate::skills::host_ingestion::SharedArmorySummary>,
 }
 
 /// Per-user rate limiter that maintains a separate sliding window per user_id.
@@ -2959,6 +2961,7 @@ async fn gateway_status_handler(
         llm_backend: state.active_config.llm_backend.clone(),
         llm_model: state.active_config.llm_model.clone(),
         enabled_channels: state.active_config.enabled_channels.clone(),
+        shared_armory: state.active_config.shared_armory.clone(),
     })
 }
 
@@ -2987,6 +2990,8 @@ struct GatewayStatusResponse {
     llm_backend: String,
     llm_model: String,
     enabled_channels: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shared_armory: Option<crate::skills::host_ingestion::SharedArmorySummary>,
 }
 
 #[cfg(test)]
@@ -4499,5 +4504,40 @@ mod tests {
     fn test_is_local_origin_rejects_garbage() {
         assert!(!is_local_origin("not-a-url"));
         assert!(!is_local_origin(""));
+    }
+
+    #[test]
+    fn test_gateway_status_response_serializes_shared_armory() {
+        let response = GatewayStatusResponse {
+            version: "test".to_string(),
+            sse_connections: 1,
+            ws_connections: 2,
+            total_connections: 3,
+            uptime_secs: 4,
+            restart_enabled: false,
+            daily_cost: None,
+            actions_this_hour: None,
+            model_usage: None,
+            llm_backend: "nearai".to_string(),
+            llm_model: "claude".to_string(),
+            enabled_channels: vec!["gateway".to_string()],
+            shared_armory: Some(crate::skills::host_ingestion::SharedArmorySummary {
+                active_armory_path: "/tmp/chimera-skills".to_string(),
+                index_path: "/tmp/chimera-skills/registry/skills.index.json".to_string(),
+                index_found: true,
+                contract_count: 1,
+                active_contract_count: 1,
+                disabled_contract_count: 0,
+                manifest_resolved_count: 1,
+                error: None,
+            }),
+        };
+
+        let json = serde_json::to_value(response).expect("serialize gateway status");
+        assert_eq!(json["shared_armory"]["contract_count"], 1);
+        assert_eq!(
+            json["shared_armory"]["active_armory_path"],
+            "/tmp/chimera-skills"
+        );
     }
 }

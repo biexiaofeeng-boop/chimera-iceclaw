@@ -304,6 +304,23 @@ impl SkillRegistry {
             .retain(|s| names_set.contains(s.manifest.name.as_str()));
     }
 
+    /// Merge externally-provided runtime skills into the registry.
+    ///
+    /// Existing skills keep precedence; duplicates by name are skipped.
+    pub fn merge_external_skills(&mut self, skills: Vec<LoadedSkill>) -> Vec<String> {
+        let mut added = Vec::new();
+        for skill in skills {
+            let name = skill.manifest.name.clone();
+            if self.has(&name) {
+                tracing::debug!("Skipping external skill '{}' (already loaded)", name);
+                continue;
+            }
+            self.skills.push(skill);
+            added.push(name);
+        }
+        added
+    }
+
     /// Check if a skill with the given name is loaded.
     pub fn has(&self, name: &str) -> bool {
         self.skills.iter().any(|s| s.manifest.name == name)
@@ -625,6 +642,7 @@ pub async fn check_gating(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::skills::{ActivationCriteria, SkillManifest, SkillSource, SkillTrust};
     use std::fs;
 
     #[tokio::test]
@@ -1090,5 +1108,59 @@ mod tests {
 
         let skill = registry.find_by_name("my-skill").unwrap();
         assert_eq!(skill.trust, SkillTrust::Trusted);
+    }
+
+    fn make_external_loaded_skill(name: &str) -> LoadedSkill {
+        let activation = ActivationCriteria {
+            keywords: vec!["shared".to_string(), name.to_string()],
+            exclude_keywords: vec![],
+            patterns: vec![],
+            tags: vec!["shared-armory".to_string()],
+            max_context_tokens: 600,
+        };
+        let compiled_patterns = LoadedSkill::compile_patterns(&activation.patterns);
+        LoadedSkill {
+            manifest: SkillManifest {
+                name: name.to_string(),
+                version: "0.0.0".to_string(),
+                description: "external runtime skill".to_string(),
+                activation,
+                metadata: None,
+            },
+            prompt_content: "external prompt".to_string(),
+            trust: SkillTrust::Installed,
+            source: SkillSource::Bundled(PathBuf::from(format!("shared-armory/{name}"))),
+            content_hash: compute_hash("external prompt"),
+            compiled_patterns,
+            lowercased_keywords: vec!["shared".to_string(), name.to_lowercase()],
+            lowercased_exclude_keywords: vec![],
+            lowercased_tags: vec!["shared-armory".to_string()],
+        }
+    }
+
+    #[tokio::test]
+    async fn test_merge_external_skills_keeps_existing_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let local_skill_dir = dir.path().join("web-intel");
+        fs::create_dir(&local_skill_dir).unwrap();
+        fs::write(
+            local_skill_dir.join("SKILL.md"),
+            "---\nname: web-intel\n---\n\nlocal prompt wins\n",
+        )
+        .unwrap();
+
+        let mut registry = SkillRegistry::new(dir.path().to_path_buf());
+        registry.discover_all().await;
+        assert_eq!(registry.count(), 1);
+
+        let merged = registry.merge_external_skills(vec![
+            make_external_loaded_skill("web-intel"),
+            make_external_loaded_skill("macro-reg-intel"),
+        ]);
+
+        assert_eq!(merged, vec!["macro-reg-intel"]);
+        assert_eq!(registry.count(), 2);
+        let web_intel = registry.find_by_name("web-intel").unwrap();
+        assert!(web_intel.prompt_content.contains("local prompt wins"));
     }
 }
